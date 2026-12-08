@@ -16,7 +16,7 @@ big_weierstrass.rs); `python3 curves.py check` re-verifies them (p, n prime, G o
 n*G = O). The target for each curve changes every day at 00:00 UTC: it is hash-to-curve of
 the drand quicknet randomness for the first round at or after midnight.
 """
-import argparse, datetime, hashlib, hmac, json, math, random, sys, urllib.error, urllib.request
+import argparse, datetime, hashlib, hmac, json, math, os, random, sys, urllib.error, urllib.request
 
 H = lambda s: int(s.replace("_", ""), 16)
 
@@ -357,15 +357,76 @@ def wait_for_next_round(rnd=None):
             time.sleep(0.2)
 
 
+def submission(name, c, d, rnd, handle):
+    Q = mul(c, d, (c["gx"], c["gy"]))
+    msg = canonical_message(name, rnd, handle)
+    sig = site_sign(c, d, msg)
+    if not site_verify(c, Q, msg, sig):
+        sys.exit("internal error: the signature does not verify")
+    return msg, dict(curve_id=name, round=rnd, handle=handle, signature_hex=sig, public_key_hex=encode(c, Q))
+
+
+def check_handle(h):
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", h or ""):
+        sys.exit("the handle must be 1-15 letters, digits or _")
+
+
+def arm(name, c, a):
+    """Wait for the round, hand its key to the waiting solver, then sign (and post) its answer at once."""
+    import time
+    if a.handle:
+        check_handle(a.handle)
+    rnd, R = wait_for_next_round(a.round)
+    Q = target_key(c, rnd, R)
+    tmp = a.keyfile + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{Q[0]} {Q[1]}\n")
+    os.replace(tmp, a.keyfile)
+    t0 = time.time()
+    print(f"{time.strftime('%H:%M:%S', time.gmtime())} UTC: round {rnd} key {encode(c, Q)} handed to the solver", flush=True)
+    with open(a.keyfile + ".round", "w") as f:   # for run.sh, to file the result under runs/<qx>
+        f.write(f"{rnd} {Q[0]},{Q[1]}\n")
+    while True:
+        try:
+            d = int(open(a.answer).read().split()[0])
+            break
+        except (OSError, ValueError, IndexError):
+            pass
+        if a.pid:
+            try:
+                os.kill(a.pid, 0)
+            except ProcessLookupError:
+                time.sleep(0.2)   # it may have written the answer as it exited
+                if not os.path.exists(a.answer):
+                    sys.exit("the solver stopped without an answer")
+        time.sleep(0.005)
+    if mul(c, d, (c["gx"], c["gy"])) != Q:
+        sys.exit(f"the solver's answer {d} does not match the key")
+    print(f"solved {time.time() - t0:.2f}s after the key was handed over ({time.strftime('%H:%M:%S', time.gmtime())} UTC)", flush=True)
+    if not a.handle:
+        return
+    msg, body = submission(name, c, d, rnd, a.handle)
+    if a.submit:
+        status, text = post_json("/api/submissions", body)
+        print(f"submitted {msg}\necdlp.live answered {status}: {text}", flush=True)
+        sys.exit(0 if status in (200, 201, 202) else 1)
+    print(f"message:   {msg}\nsignature: {body['signature_hex']}\npublic key: {body['public_key_hex']}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["list", "check", "today", "next", "params", "random", "round", "proof", "submit", "verify"])
+    ap.add_argument("cmd", choices=["list", "check", "today", "next", "arm", "params", "random", "round", "proof", "submit", "verify"])
     ap.add_argument("curve", nargs="?")
     ap.add_argument("pubkey", nargs="*")
     ap.add_argument("--round", type=int)
     ap.add_argument("--key", help="file holding the private key (as written by rho)")
     ap.add_argument("--handle")
     ap.add_argument("--sig")
+    ap.add_argument("--keyfile", help="arm: where to write the new key (\"qx qy\") for the waiting solver")
+    ap.add_argument("--answer", help="arm: the file the solver writes the private key to")
+    ap.add_argument("--pid", type=int, help="arm: the solver's process id (stop waiting if it exits)")
+    ap.add_argument("--submit", action="store_true", help="arm: post the solution to ecdlp.live (default: print it)")
     a = ap.parse_intermixed_args()
 
     if a.cmd == "list":
@@ -387,7 +448,11 @@ def main():
     name = a.curve.lower()
     c = curve(name)
 
-    if a.cmd == "next":
+    if a.cmd == "arm":
+        if not (a.keyfile and a.answer):
+            sys.exit("arm needs --keyfile and --answer")
+        arm(name, c, a)
+    elif a.cmd == "next":
         rnd, R = wait_for_next_round(a.round)
         print(rnd, encode(c, target_key(c, rnd, R)))
     elif a.cmd == "today":
@@ -445,16 +510,9 @@ def main():
     elif a.cmd == "submit":
         if not (a.key and a.handle and a.round):
             sys.exit("submit needs --key, --handle and --round")
-        import re
-        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", a.handle):
-            sys.exit("the handle must be 1-15 letters, digits or _")
+        check_handle(a.handle)
         d = int(open(a.key).read().split()[0])
-        Q = mul(c, d, (c["gx"], c["gy"]))
-        msg = canonical_message(name, a.round, a.handle)
-        sig = site_sign(c, d, msg)
-        if not site_verify(c, Q, msg, sig):
-            sys.exit("internal error: the signature does not verify")
-        body = dict(curve_id=name, round=a.round, handle=a.handle, signature_hex=sig, public_key_hex=encode(c, Q))
+        msg, body = submission(name, c, d, a.round, a.handle)
         print(f"submitting {msg}")
         status, text = post_json("/api/submissions", body)
         print(f"ecdlp.live answered {status}: {text}")

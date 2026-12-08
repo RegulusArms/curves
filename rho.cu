@@ -32,6 +32,11 @@
 #include <cstddef>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
+#include <cerrno>
+#include <stdio_ext.h>
+#include <csignal>
 #include <dirent.h>
 #include <cuda_runtime.h>
 
@@ -71,6 +76,8 @@ __constant__ int cExpBits;
 __constant__ u32 cN[4];
 __constant__ u32 cDPmask;
 __constant__ uint4 cEx, cEy, cEc;   // escape point E = e*G (Montgomery) and e
+__constant__ uint4 cDx, cDy;        // restart step D = d*G (Montgomery)
+__constant__ int cRestart;          // 1: a walk's next start is its last start + D; 0: start_point(w, rc+1)
 
 __device__ __forceinline__ fe ld(const uint4 &q) { fe r; r.v[0] = q.x; r.v[1] = q.y; r.v[2] = q.z; r.v[3] = q.w; return r; }
 __device__ __forceinline__ uint4 st(const fe &a) { return make_uint4(a.v[0], a.v[1], a.v[2], a.v[3]); }
@@ -397,18 +404,20 @@ __host__ __device__ __forceinline__ u64 splitmix(u64 &s) {
 }
 
 // scalar in [1, n) from two 64-bit words (mask to bitlen(n), one conditional subtract)
-__host__ __device__ __forceinline__ void seed_scalars(u64 seed, u32 w, u32 rc, const u32 *n, int nbits,
+// b is masked to nbits_b bits instead (precompute: 1 bit, so b = 1; table solve: 16 bits)
+__host__ __device__ __forceinline__ void seed_scalars(u64 seed, u32 w, u32 rc, const u32 *n, int nbits, int nbits_b,
                                                       u32 a[4], u32 b[4]) {
     u64 s = seed + (u64)w * 0xD1B54A32D192ED03ull + (u64)rc * 0xABC98388FB8FAC03ull;
     u32 *outs[2] = {a, b};
     for (int t = 0; t < 2; t++) {
         u64 hi = splitmix(s), lo = splitmix(s);
         u32 *o = outs[t];
+        const int nb = t ? nbits_b : nbits;
         o[0] = (u32)lo; o[1] = (u32)(lo >> 32); o[2] = (u32)hi; o[3] = (u32)(hi >> 32);
         for (int i = 0; i < 4; i++) {
             int lo_bit = 32 * i;
-            if (nbits <= lo_bit) o[i] = 0;
-            else if (nbits < lo_bit + 32) o[i] &= (1u << (nbits - lo_bit)) - 1;
+            if (nb <= lo_bit) o[i] = 0;
+            else if (nb < lo_bit + 32) o[i] &= (1u << (nb - lo_bit)) - 1;
         }
         bool ge = true;
         for (int i = 3; i >= 0; i--) if (o[i] != n[i]) { ge = o[i] > n[i]; break; }
@@ -417,13 +426,13 @@ __host__ __device__ __forceinline__ void seed_scalars(u64 seed, u32 w, u32 rc, c
     }
 }
 
-__constant__ int cNbits;
+__constant__ int cNbits, cNbitsB;
 __constant__ u64 cSeed;
 
 // X = ~(a*G + b*Q) via tables of 2^i*G, 2^i*Q (Montgomery affine)
-__device__ __noinline__ void start_point(u32 w, u32 rc, const uint4 *TG, const uint4 *TQ, uint4 &ox, uint4 &oy) {
+__device__ __noinline__ void start_point(u32 w, u32 rc, const uint4 *TG, const uint4 *TQ, uint4 &ox, uint4 &oy, uint4 *S = nullptr) {
     u32 s[2][4];
-    seed_scalars(cSeed, w, rc, cN, cNbits, s[0], s[1]);
+    seed_scalars(cSeed, w, rc, cN, cNbits, cNbitsB, s[0], s[1]);
     bool inf = true; fe ax = fone(), ay = fone();
     for (int t = 0; t < 2; t++) {
         const uint4 *T = t ? TQ : TG;
@@ -437,8 +446,20 @@ __device__ __noinline__ void start_point(u32 w, u32 rc, const uint4 *TG, const u
             ax = x3;
         }
     }
+    if (S) { S[0] = st(ax); S[1] = st(ay); }   // the start itself, before the sign is fixed
     if (ay.v[0] & 1) ay = fneg(ay);
     ox = st(ax); oy = st(ay);
+}
+
+// Next start of a walk: S <- S + D (one addition), returned with y made even
+__device__ __noinline__ void next_start(uint4 *S, uint4 &ox, uint4 &oy) {
+    const fe sx = ld(S[0]), sy = ld(S[1]), dx = ld(cDx), dy = ld(cDy);
+    const fe lam = fmul(fsub(dy, sy), finv(fsub(dx, sx)));
+    const fe x3 = fsub(fsub(fsqr(lam), sx), dx);
+    fe y3 = fsub(fmul(lam, fsub(sx, x3)), sy);
+    S[0] = st(x3); S[1] = st(y3);
+    if (y3.v[0] & 1) y3 = fneg(y3);
+    ox = st(x3); oy = st(y3);
 }
 
 struct DPRec { uint4 x; u64 start_gi, dp_gi; u32 walk, rc, pad[2]; };   // x in Montgomery form
@@ -451,22 +472,22 @@ __device__ __forceinline__ void put_walk(uint4 *X, u32 *Y, u32 nw, u32 w, uint4 
     X[w] = x; Y[w] = y.x; Y[nw + w] = y.y; Y[2 * nw + w] = y.z;
 }
 
-__global__ void init_kernel(uint4 *X, u32 *Y, const uint4 *TG, const uint4 *TQ, u32 nwalks) {
+__global__ void init_kernel(uint4 *X, u32 *Y, const uint4 *TG, const uint4 *TQ, uint4 *S, u32 nwalks) {
     u32 w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= nwalks) return;
     uint4 x, y;
-    start_point(w, 0, TG, TQ, x, y);
+    start_point(w, 0, TG, TQ, x, y, S + 2 * (size_t)w);
     put_walk(X, Y, nwalks, w, x, y, 0);
 }
 
 // ----------------------------------------------------------------------------
 // Main walk: each thread advances K walks per iteration with one inversion.
 // Walk k of thread t lives at index k*nthreads + t (coalesced).
-// After a distinguished point a walk restarts from start_point(w, rc+1).
+// After a distinguished point a walk restarts from its last start + D (or start_point(w, rc+1)).
 // ----------------------------------------------------------------------------
 template <int K>
 __global__ void __launch_bounds__(256, 3)
-walk_kernel(uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const uint4 *TQ,
+walk_kernel(uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const uint4 *TQ, uint4 *S,
             const RTab *tab, int iters, u64 iter_base, DPRec *out, u32 *cnt, u32 cap) {
     __shared__ uint4 sRx[R_COUNT], sRy[R_COUNT];   // 32 KB
     for (int i = threadIdx.x; i < R_COUNT; i += blockDim.x) { sRx[i] = tab->x[i]; sRy[i] = tab->y[i]; }
@@ -555,7 +576,8 @@ walk_kernel(uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const 
                             out[idx] = r;
                         }
                         uint4 ny;
-                        start_point(w, rc + 1, TG, TQ, nx, ny);
+                        if (cRestart) next_start(S + 2 * (size_t)w, nx, ny);
+                        else start_point(w, rc + 1, TG, TQ, nx, ny);
                         put_walk(X, Y, nw, w, nx, ny, 0);
                         nx.w |= ny.w << TOP_BITS;
                         RC[w] = rc + 1; SG[w] = gi + 1; CX[w] = 0;
@@ -723,8 +745,17 @@ static u128 hinv(const HF &F, u128 a) {
 struct FileRec { uint4 x; u64 session, start_gi, dp_gi; u32 walk, rc; };   // 48 bytes, x Montgomery
 struct DPHeader { char magic[8]; u128 curve[8]; u64 table_seed; u32 dp, pad; };
 
+// Precompute table: DPs of walks that start at a*G + G, so their logs are known once replayed.
+// Kept as 32-byte records (low 64 bits of x + what replay needs); the file grows as it is built.
+// <table>.sessions lists the session seeds the records refer to, one hex number per line.
+struct TabRec { u64 key, start_gi; u32 len, walk, rc; uint16_t sess, gpu; };
+struct TabHeader { char magic[8]; u64 pad0; u128 curve[6]; u64 table_seed; u32 dp, recsize; };
+static const u64 GOLD = 0x9E3779B97F4A7C15ull;
+static volatile sig_atomic_t g_sigint = 0;
+static void on_sigint(int) { if (g_sigint) _exit(130); g_sigint = 1; }
+
 // Index of all DPs, for finding two with the same x. Compact open addressing: one 8-byte
-// slot per DP = 32-bit fingerprint (low word of x) | 32-bit id. Ids are handed out in
+// slot per DP = 26-bit fingerprint (low bits of x) | 38-bit id (precompute tables pass 2^32). Ids are handed out in
 // order and map to (source file, record number) through a short list of runs, so the
 // full record stays on disk. A fingerprint match is confirmed against the record's
 // 64-bit key on disk (the caller's "same" check), so false matches cost one read.
@@ -738,10 +769,24 @@ struct DPIndex {
     u64 next_id = 1;                          // 0 marks an empty slot
 
     static u64 key(const uint4 &x) { u64 k = ((u64)x.y << 32) | x.x; return k ? k : 1; }
+    // Anonymous memory, huge pages where the kernel allows, and touched up front by many
+    // threads: left lazy, the first inserts each fault in a fresh page while the GPU threads
+    // wait on the DP lock, which slowed the first minute or two of big runs several-fold.
     void alloc(size_t nslots) {
-        free(slots); n = std::max<size_t>(nslots, 1 << 16); used = 0;
-        slots = (u64 *)calloc(n, sizeof(u64));
-        if (!slots) { fprintf(stderr, "cannot allocate %.1f GB for the DP index; use a smaller --index-gb\n", n * 8 / 1e9); exit(1); }
+        if (slots) munmap(slots, n * sizeof(u64));
+        n = std::max<size_t>(nslots, 1 << 16); used = 0;
+        void *m = mmap(nullptr, n * sizeof(u64), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { fprintf(stderr, "cannot allocate %.1f GB for the DP index; use a smaller --index-gb\n", n * 8 / 1e9); exit(1); }
+        madvise(m, n * sizeof(u64), MADV_HUGEPAGE);
+        slots = (u64 *)m;
+        const size_t nt = std::max(1u, std::min(64u, std::thread::hardware_concurrency()));
+        const size_t chunk = (n + nt - 1) / nt;
+        std::vector<std::thread> th;
+        for (size_t t = 0; t < nt; t++) th.emplace_back([=] {
+            size_t a = std::min(n, t * chunk), b = std::min(n, a + chunk);
+            if (b > a) memset(slots + a, 0, (b - a) * sizeof(u64));
+        });
+        for (auto &x : th) x.join();
     }
     size_t home(u64 k) const { return (size_t)(((u128)(k * 0x9E3779B97F4A7C15ull) * n) >> 64); }
     u64 value(u64 id) const {   // id -> packed (source << SRC_SHIFT | record)
@@ -749,45 +794,52 @@ struct DPIndex {
         while (hi - lo > 1) { size_t mid = (lo + hi) / 2; if (runs[mid].first_id <= id) lo = mid; else hi = mid; }
         return runs[lo].src_idx + (id - runs[lo].first_id);
     }
+    static const int ID_BITS = 38;
+    static const u64 ID_MASK = (1ull << ID_BITS) - 1;
+    static u64 fp(u64 k) { return k & ((1ull << (64 - ID_BITS)) - 1); }
     void place(u64 k, u64 id) {
         size_t i = home(k);
         while (slots[i]) i = i + 1 == n ? 0 : i + 1;
-        slots[i] = ((u64)(u32)k << 32) | id; used++;
+        slots[i] = (fp(k) << ID_BITS) | id; used++;
     }
     bool full() const { return (used + 1) * 100 > n * 92; }
     // Returns the packed value of an existing DP with the same key, or -1 after inserting.
     template <class Same> long long insert(u64 k, u64 v, Same same) {
         size_t i = home(k);
-        const u32 fp = (u32)k;
+        const u64 f = fp(k);
         while (slots[i]) {
-            if ((u32)(slots[i] >> 32) == fp) { u64 ov = value((u32)slots[i]); if (same(ov, k)) return (long long)ov; }
+            if ((slots[i] >> ID_BITS) == f) { u64 ov = value(slots[i] & ID_MASK); if (same(ov, k)) return (long long)ov; }
             i = i + 1 == n ? 0 : i + 1;
         }
-        if (next_id > 0xffffffffull) { fprintf(stderr, "more than 2^32 DPs: restart with a larger --dp\n"); exit(1); }
+        if (next_id > ID_MASK) { fprintf(stderr, "more than 2^38 DPs: use a larger --dp\n"); exit(1); }
         const u64 id = next_id++;
         if (runs.empty() || runs.back().src_idx + (id - runs.back().first_id) != v) runs.push_back({id, v});
-        slots[i] = ((u64)fp << 32) | id; used++;
+        slots[i] = (f << ID_BITS) | id; used++;
         return -1;
     }
 };
 
 struct Ctx {
     Curve C; HF F; int nbits; u32 dpmask;
+    int restart = 1; u128 d = 0;   // restart rule (see cRestart) and D = d*G
     const RTab *tab; uint4 Ex, Ey, Ec;
 };
 
 struct Replayed { bool ok; u128 a, b, x, y; };   // x, y in normal form
 
-// Re-run one walk segment exactly as the GPU did, now tracking a and b.
-// dpmask: the DP criterion the record was produced with (from its file's header)
-static Replayed replay(const Ctx &X, const FileRec &r, u32 dpmask) {
+// Re-run one walk segment exactly as the GPU did, now tracking a and b (start a*G + b*Qp).
+// dpmask: the DP criterion the record was produced with (from its file's header);
+// nbits_b: width of the walk's b scalar; key_only: the record holds only the low 64 bits of x.
+static Replayed replay(const Ctx &X, const FileRec &r, u32 dpmask, const Pt &Qp, int nbits_b, bool key_only, int restart) {
     const Curve &C = X.C; const HF &F = X.F;
     Replayed out{false, 0, 0, 0, 0};
     u32 sa[4], sb[4]; uint4 n4 = to4(C.n); u32 n[4] = {n4.x, n4.y, n4.z, n4.w};
-    seed_scalars(r.session, r.walk, r.rc, n, X.nbits, sa, sb);
+    seed_scalars(r.session, r.walk, r.rc, n, X.nbits, nbits_b, sa, sb);
+    if (restart) seed_scalars(r.session, r.walk, 0, n, X.nbits, nbits_b, sa, sb);
     u128 a = (u128)sa[0] | ((u128)sa[1] << 32) | ((u128)sa[2] << 64) | ((u128)sa[3] << 96);
+    if (restart) a = addm(a, mulm(X.d, r.rc, C.n), C.n);   // start rc = start 0 + rc*D
     u128 b = (u128)sb[0] | ((u128)sb[1] << 32) | ((u128)sb[2] << 64) | ((u128)sb[3] << 96);
-    Pt P = padd(C, pmul(C, a, Pt{C.gx, C.gy, false}), pmul(C, b, Pt{C.qx, C.qy, false}));
+    Pt P = padd(C, pmul(C, a, Pt{C.gx, C.gy, false}), pmul(C, b, Qp));
     if (P.inf) return out;
     u128 R2 = 1; for (int i = 0; i < 256; i++) R2 = addm(R2, R2, C.p);
     u128 x = hmul(F, P.x, R2), y = hmul(F, P.y, R2);
@@ -808,7 +860,8 @@ static Replayed replay(const Ctx &X, const FileRec &r, u32 dpmask) {
         if (y3 & 1) { y3 = F.p - y3; a = subm(0, a, C.n); b = subm(0, b, C.n); }
         t = 0; esc = false;
         if (((u32)(x3 >> 32) & dpmask) == 0) {
-            if (gi != r.dp_gi || x3 != from4(r.x)) return out;   // diverged from the GPU
+            const bool same = key_only ? (u64)x3 == ((u64)r.x.y << 32 | r.x.x) : x3 == from4(r.x);
+            if (gi != r.dp_gi || !same) return out;   // diverged from the GPU
             out.ok = true; out.a = a; out.b = b;
             out.x = hmul(F, x3, 1); out.y = hmul(F, y3, 1);
             return out;
@@ -834,8 +887,8 @@ static bool try_solve(const Curve &C, const Replayed &e1, const Replayed &e2, u1
 
 template <int K>
 static void launch_walk(int blocks, int threads, uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG,
-                        const uint4 *TQ, const RTab *tab, int iters, u64 base, DPRec *out, u32 *cnt, u32 cap) {
-    walk_kernel<K><<<blocks, threads>>>(X, Y, CX, RC, SG, TG, TQ, tab, iters, base, out, cnt, cap);
+                        const uint4 *TQ, uint4 *S, const RTab *tab, int iters, u64 base, DPRec *out, u32 *cnt, u32 cap) {
+    walk_kernel<K><<<blocks, threads>>>(X, Y, CX, RC, SG, TG, TQ, S, tab, iters, base, out, cnt, cap);
 }
 
 int main(int argc, char **argv) {
@@ -845,7 +898,9 @@ int main(int argc, char **argv) {
     std::string import_dir;
     int dp = 0, blocks = 0, bps = 2, threads = 256, verify_dps = 0, selftest = 0, K = 128;
     u64 table_seed = 0x109109109ull, session = 0;
-    double target_ms = 400, bench = 0, index_gb = 0;
+    double target_ms = 400, bench = 0, index_gb = 0, table_max = 0, table_hours = 0;
+    std::string table_path, wait_key;
+    bool table_ram = false, precompute = false, ms_set = false;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
         auto next = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", s.c_str()); exit(1); } return argv[++i]; };
@@ -863,23 +918,56 @@ int main(int argc, char **argv) {
         else if (s == "--verify-dps") verify_dps = atoi(next());
         else if (s == "--selftest") selftest = 1;
         else if (s == "--bench") bench = atof(next());
-        else if (s == "--ms") target_ms = atof(next());
+        else if (s == "--ms") target_ms = atof(next()), ms_set = true;
         else if (s == "--index-gb") index_gb = atof(next());
+        else if (s == "--table") table_path = next();
+        else if (s == "--table-ram") table_ram = true;
+        else if (s == "--precompute") precompute = true;
+        else if (s == "--table-max") table_max = atof(next());
+        else if (s == "--table-hours") table_hours = atof(next());
+        else if (s == "--wait-key") wait_key = next();
         else {
             printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|24|32|48|64|128|256]\n"
                    "          [--import OTHER_DPFILE]... [--import-dir DIR]  (DP files from other machines, re-read while running;\n"
                    "          every *.bin in DIR is imported, including files that appear later)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
                    "          [--index-gb GB]  (RAM for the DP index; default: enough for 3x the expected DPs, at most 60%% of RAM)\n"
+                   "Precompute tables (DPs with known logs, reused for every key on the curve):\n"
+                   "          --table FILE        use this table; with --precompute, extend it (saved as it grows, resumable)\n"
+                   "          --table-ram         build the table in RAM only (with --precompute; gone when the program ends)\n"
+                   "          --precompute        add to the table instead of solving; Ctrl-C stops (a file table is kept)\n"
+                   "          --table-max N       stop adding at N entries (default: what fits in RAM, and on disk for a file)\n"
+                   "          --table-hours H     the time there is to build it (picks the DP rule; default: unlimited)\n"
+                   "          --wait-key FILE     precompute until FILE appears (\"qx qy\" in decimal), then solve that key\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
                    "'gx ...', 'gy ...', 'qx ...', 'qy ...' (decimal), optional 'k ...' for testing.\n", argv[0]);
             return 1;
         }
     }
     if (dp < 0 || dp > 32) { fprintf(stderr, "--dp must be 1..32 (0 = automatic)\n"); return 1; }
+    const bool tmode = !table_path.empty() || table_ram;
+    int restart_mode = 1;
+    if (!wait_key.empty() && !ms_set) target_ms = 100;   // shorter launches: the switch to the key waits for one
+    if (table_ram && !table_path.empty()) { fprintf(stderr, "use --table FILE or --table-ram, not both\n"); return 1; }
+    if (table_ram && !precompute) { fprintf(stderr, "--table-ram builds a table, so it needs --precompute\n"); return 1; }
+    if (precompute && !tmode) { fprintf(stderr, "--precompute needs --table FILE or --table-ram\n"); return 1; }
+    if (!wait_key.empty() && !precompute) { fprintf(stderr, "--wait-key needs --precompute\n"); return 1; }
+    if (tmode && bench) { fprintf(stderr, "--bench does not use a table\n"); return 1; }
+    if (tmode && !imports.empty()) { fprintf(stderr, "--import does not work with a table\n"); return 1; }
+    // An existing table fixes the DP rule (its walks end at its DPs)
+    if (!table_path.empty()) {
+        if (FILE *f = fopen(table_path.c_str(), "rb")) {
+            TabHeader h;
+            if (fread(&h, sizeof h, 1, f) == 1 && memcmp(h.magic, "ECTAB01", 8) == 0) {
+                if (dp && dp != (int)h.dp) { fprintf(stderr, "%s was built with --dp %u; use that (or leave --dp out)\n", table_path.c_str(), h.dp); return 1; }
+                dp = (int)h.dp;
+            }
+            fclose(f);
+        }
+    }
     // A run being resumed keeps the DP rule its file was started with: replay needs it,
     // and walks with different rules miss each other's collisions.
-    if (!bench) {
+    if (!bench && !tmode) {
         if (FILE *f = fopen(dpfile, "rb")) {
             DPHeader h;
             if (fread(&h, sizeof h, 1, f) == 1 && memcmp(h.magic, "ECRHO03", 8) == 0 && h.dp) {
@@ -888,6 +976,7 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 dp = (int)h.dp;
+                restart_mode = h.pad ? 1 : 0;   // files from before the restart step resume with the old rule
             }
             fclose(f);
         }
@@ -896,6 +985,7 @@ int main(int argc, char **argv) {
     if (K != 16 && K != 24 && K != 32 && K != 48 && K != 64 && K != 128 && K != 256) { fprintf(stderr, "--k must be 16, 24, 32, 48, 64, 128 or 256\n"); return 1; }
 
     Ctx X;
+    X.restart = restart_mode;
     Curve &C = X.C;
     C = params ? load_params(params) : eccp109();
     Pt G{C.gx, C.gy, false}, Q{C.qx, C.qy, false};
@@ -942,7 +1032,10 @@ int main(int argc, char **argv) {
         u128 e = rand_n(trng);
         Pt E = pmul(C, e, G);
         X.Ex = to4(mont(E.x)); X.Ey = to4(mont(E.y)); X.Ec = to4(e);
+        X.d = rand_n(trng);
     }
+    Pt Dp = pmul(C, X.d, G);
+    const uint4 Dx4 = to4(mont(Dp.x)), Dy4 = to4(mont(Dp.y));
     X.tab = htab;
     std::vector<uint4> TG(2 * X.nbits), TQ(2 * X.nbits);
     { Pt g = G, q = Q;
@@ -960,7 +1053,7 @@ int main(int argc, char **argv) {
     if (devs.empty()) { fprintf(stderr, "no CUDA GPUs found\n"); return 1; }
 
     std::vector<int> devblocks(devs.size());
-    double expected_dps = 0;
+    double expected_dps = 0, table_target = 0;
     u64 all_walks = 0;
     for (size_t di = 0; di < devs.size(); di++) {
         int d = devs[di];
@@ -974,10 +1067,43 @@ int main(int argc, char **argv) {
     // dp to keep that near 5% of the expected work (more GPUs -> more walks -> lower dp).
     {
         const double exp_it = sqrt(3.14159265358979 * (double)C.n / 4.0);
+        // The host takes about 4M DPs/s; GPUs do roughly 8000 iterations/s per walk
+        const int dp_min = std::max(4, (int)ceil(log2((double)all_walks * 8000 / 4e6)));
+        const bool dp_auto = !dp;
+        if (tmode) {
+            // Table size target: what fits in RAM (index 8 B/entry, plus 32 B if the records live
+            // in RAM) and, for a file, on its disk. dp then balances the walk to a table entry
+            // (curve/2 / (T * 2^dp) steps) against every walk's run to its DP (walks * 2^dp).
+            const double ram = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE);
+            double cap = 0.7 * ram / (8 / 0.85 + (table_ram ? sizeof(TabRec) : 0));
+            if (!table_path.empty()) {
+                std::string dir = table_path; size_t sl = dir.rfind('/'); dir = sl == std::string::npos ? "." : dir.substr(0, sl);
+                struct stat st; double have = stat(table_path.c_str(), &st) == 0 ? (double)st.st_size : 0;
+                struct statvfs vf;
+                if (statvfs(dir.c_str(), &vf) == 0) cap = std::min(cap, (0.9 * (double)vf.f_bavail * vf.f_frsize + have) / sizeof(TabRec));
+            }
+            table_target = table_max > 0 ? std::min(table_max, cap) : cap;
+            if (!dp) {
+                // Pick dp for the fastest solve: the table covers entries * 2^dp points, so a walk
+                // needs ~(curve/2)/coverage steps to reach it, and every walk runs ~2^dp to its DP.
+                // Entries are limited by RAM/disk and, with --table-hours, by the time to build them.
+                const double ell = (double)C.n / 2, rate_est = (double)all_walks * 8000;
+                double best = 1e300;
+                for (int d = dp_min; d <= 32; d++) {
+                    double t = table_target;
+                    if (table_hours > 0) t = std::min(t, rate_est * table_hours * 3600 / pow(2.0, d));
+                    const double w = ell / std::max(1.0, t * pow(2.0, d)) + (double)all_walks * pow(2.0, d);
+                    if (w < best) { best = w; dp = d; }
+                }
+            }
+        }
         if (!dp) dp = std::max(8, std::min(32, (int)floor(log2(0.05 * exp_it / (double)all_walks))));
+        if (dp_auto && dp < dp_min) dp = std::min(32, dp_min);
         const double ndps = exp_it / pow(2.0, dp);
         expected_dps = ndps;
-        printf("DP bits: %d -> ~%.3g distinguished points expected (~%.1f GB on disk, ~%.1f GB at 2.4x = 99%% of runs)\n",
+        if (tmode) printf("Table: up to %.3g entries (%s), DP bits %d\n", table_target,
+                          table_max > 0 ? "--table-max" : table_ram ? "what fits in RAM" : "what fits in RAM and on disk", dp);
+        else printf("DP bits: %d -> ~%.3g distinguished points expected (~%.1f GB on disk, ~%.1f GB at 2.4x = 99%% of runs)\n",
                dp, ndps, ndps * 48 / 1e9, ndps * 2.42 * 48 / 1e9);
     }
     X.dpmask = dp == 32 ? 0xffffffffu : ((1u << dp) - 1);
@@ -998,9 +1124,13 @@ int main(int argc, char **argv) {
         CK(cudaMemcpyToSymbol(cPinv, &pinv, 4));
         CK(cudaMemcpyToSymbol(cDPmask, &X.dpmask, 4));
         CK(cudaMemcpyToSymbol(cNbits, &X.nbits, 4));
+        CK(cudaMemcpyToSymbol(cNbitsB, &X.nbits, 4));
         CK(cudaMemcpyToSymbol(cEx, &X.Ex, 16));
         CK(cudaMemcpyToSymbol(cEy, &X.Ey, 16));
         CK(cudaMemcpyToSymbol(cEc, &X.Ec, 16));
+        CK(cudaMemcpyToSymbol(cDx, &Dx4, 16));
+        CK(cudaMemcpyToSymbol(cDy, &Dy4, 16));
+        CK(cudaMemcpyToSymbol(cRestart, &X.restart, 4));
 
         const int T = 4096;
         std::vector<uint4> ha(T), hb(T), hc(T), hd(T), he(T); std::vector<u128> xa(T), xb(T);
@@ -1042,15 +1172,41 @@ int main(int argc, char **argv) {
     DPIndex index;
     {   // one allocation, sized for 3x the expected DPs (99.8% of runs), capped at 60% of RAM
         const double ram = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE);
-        const double want = 3.0 * expected_dps / 0.85 * 8;
-        const double bytes = bench ? 0 : index_gb > 0 ? index_gb * 1e9 : std::min(want, 0.6 * ram);
+        double want = 3.0 * expected_dps / 0.85 * 8;
+        if (tmode) want = (table_target + 3.0 * expected_dps) / 0.85 * 8;
+        const double bytes = bench ? 0 : index_gb > 0 ? index_gb * 1e9 : std::min(want, (tmode ? 0.75 : 0.6) * ram);
         index.alloc((size_t)(bytes / 8));
         if (!bench)
-            printf("DP index: %.1f GB of RAM, room for %.3g DPs (%.1fx the expected count) before it is rebuilt larger\n",
-                   index.n * 8 / 1e9, index.n * 0.92, index.n * 0.92 / expected_dps);
+        {
+            if (tmode) printf("DP index: %.1f GB of RAM, room for %.3g entries before it is rebuilt larger\n", index.n * 8 / 1e9, index.n * 0.92);
+            else printf("DP index: %.1f GB of RAM, room for %.3g DPs (%.1fx the expected count) before it is rebuilt larger\n",
+                        index.n * 8 / 1e9, index.n * 0.92, index.n * 0.92 / expected_dps);
+        }
     }
     u64 nrec = 0;
     FILE *fdp = nullptr;
+    // Own DP records are also kept in RAM when they fit (48 bytes each), so a full disk only
+    // stops the file growing (pull/resume then see part of the run) instead of ending it.
+    std::vector<FileRec> ram_recs;
+    bool in_ram = false, disk_full = false;
+    u64 nrec_disk = 0;   // records known to be whole in the file
+    if (tmode) { in_ram = true; disk_full = true; }   // a table solve keeps its few own DPs in RAM only
+    else if (!bench) {
+        const double ram = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE);
+        const double need = 2.42 * expected_dps * sizeof(FileRec);
+        in_ram = need + index.n * 8.0 < 0.8 * ram;
+        if (in_ram) ram_recs.reserve((size_t)(1.2 * expected_dps));
+        std::string dir = dpfile; size_t sl = dir.rfind('/'); dir = sl == std::string::npos ? "." : dir.substr(0, sl);
+        struct statvfs vf;
+        if (statvfs(dir.c_str(), &vf) == 0) {
+            const double fr = (double)vf.f_bavail * vf.f_frsize;
+            if (fr < need)
+                printf("Disk: %.1f GB free in %s, the DP file may need %.1f GB: %s\n", fr / 1e9, dir.c_str(), need / 1e9,
+                       in_ram ? "records are kept in RAM, so the run goes on if the disk fills (the file then stops growing)"
+                              : "NOT enough RAM to keep them there either; free disk space or raise --dp");
+        }
+        if (in_ram) printf("DP records: kept in RAM as well as on disk (~%.1f GB at the expected count)\n", expected_dps * sizeof(FileRec) / 1e9);
+    }
     struct Pend { u64 old; FileRec r; u32 mask; };   // existing index value, new record and its DP mask
     std::vector<Pend> pending;
     u128 answer = 0;
@@ -1059,24 +1215,52 @@ int main(int argc, char **argv) {
 
     // DP files from other machines (same curve and table): read-only, followed as they grow.
     // Index values: low 40 bits = record number, high bits = source (0 = own file, i+1 = import i).
-    struct Import { std::string path; FILE *f = nullptr; u64 nrec = 0; int dp = 0; bool bad = false; };
+    struct Import { std::string path; FILE *f = nullptr; u64 nrec = 0; int dp = 0, restart = 0; bool bad = false; };
     std::vector<Import> imps;
     for (auto &pth : imports) { Import im; im.path = pth; imps.push_back(im); }
     double imported_work = 0;
     const u64 SRC_SHIFT = 40;
+
+    // Precompute table (source TAB_SRC in index values): records in RAM (--table-ram) or in the
+    // table file, plus the batch being added. tab_n = records stored.
+    const u64 TAB_SRC = (1ull << (63 - SRC_SHIFT)) - 1;   // below the sign bit: insert returns values as long long
+    std::vector<TabRec> tab_v, tab_batch;
+    std::vector<u64> sessions;
+    FILE *ftab = nullptr;
+    u64 tab_n = 0, tab_dups = 0, pre_dups = 0;   // tab_dups: repeated entries in the file; pre_dups: skipped this run
+    const int nbits_b_t = tmode ? std::min(16, X.nbits) : X.nbits;   // b width of the target's walks
+    auto tab_get = [&](u64 i) {
+        if (table_ram) return tab_v[i];
+        if (i >= tab_n) return tab_batch[i - tab_n];
+        TabRec t;
+        if (pread(fileno(ftab), &t, sizeof t, (off_t)(sizeof(TabHeader) + i * sizeof(TabRec))) != (ssize_t)sizeof t) {
+            fprintf(stderr, "cannot read entry %llu of %s\n", (unsigned long long)i, table_path.c_str()); exit(1);
+        }
+        return t;
+    };
+    auto tab_file = [&](const TabRec &t) {
+        FileRec f{};
+        f.x.x = (u32)t.key; f.x.y = (u32)(t.key >> 32);
+        f.session = sessions[t.sess] + (u64)t.gpu * GOLD;
+        f.start_gi = t.start_gi; f.dp_gi = t.start_gi + t.len; f.walk = t.walk; f.rc = t.rc;
+        return f;
+    };
+    auto is_tab = [&](u64 v) { return (v >> SRC_SHIFT) == TAB_SRC; };
 
     // pread leaves the stdio position alone, so this is safe while a file is being read in order
     auto src_fd = [&](u64 src) { return src ? fileno(imps[src - 1].f) : fileno(fdp); };
     auto read_rec = [&](u64 v) {
         FileRec r;
         u64 src = v >> SRC_SHIFT, i = v & ((1ull << SRC_SHIFT) - 1);
+        if (src == TAB_SRC) return tab_file(tab_get(i));
+        if (!src && in_ram && i < ram_recs.size()) return ram_recs[i];
         long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
         if (pread(src_fd(src), &r, sizeof r, off) != (ssize_t)sizeof r) {
             fprintf(stderr, "cannot read DP %llu of %s\n", (unsigned long long)i, src ? imps[src - 1].path.c_str() : dpfile); exit(1);
         }
         return r;
     };
-    auto same_key = [&](u64 v, u64 k) { return DPIndex::key(read_rec(v).x) == k; };
+    auto same_key = [&](u64 v, u64 k) { return is_tab(v) ? tab_get(v & ((1ull << SRC_SHIFT) - 1)).key == k : DPIndex::key(read_rec(v).x) == k; };
     // Rebuild the index 1.5x larger (or to the budget) by re-reading every stored DP from its file
     auto rebuild_index = [&](size_t nslots) {
         auto t0 = std::chrono::steady_clock::now();
@@ -1084,10 +1268,25 @@ int main(int argc, char **argv) {
         fflush(stdout);
         index.alloc(nslots);
         std::vector<FileRec> buf(1 << 16);
+        std::vector<TabRec> tbuf(1 << 16);
         for (size_t ri = 0; ri < index.runs.size(); ri++) {
             const u64 first = index.runs[ri].first_id;
             const u64 last = ri + 1 < index.runs.size() ? index.runs[ri + 1].first_id : index.next_id;
             const u64 sv = index.runs[ri].src_idx, src = sv >> SRC_SHIFT, i0 = sv & ((1ull << SRC_SHIFT) - 1);
+            if (src == TAB_SRC || (src == 0 && in_ram)) {   // from RAM, or the table file in chunks
+                for (u64 id = first; id < last;) {
+                    const u64 i = i0 + (id - first);
+                    if (src == 0) { index.place(DPIndex::key(ram_recs[i].x), id); id++; continue; }
+                    if (table_ram || i >= tab_n) { index.place(tab_get(i).key, id); id++; continue; }
+                    const u64 cnt = std::min<u64>({(u64)tbuf.size(), last - id, tab_n - i});
+                    if (pread(fileno(ftab), tbuf.data(), cnt * sizeof(TabRec), (off_t)(sizeof(TabHeader) + i * sizeof(TabRec))) != (ssize_t)(cnt * sizeof(TabRec))) {
+                        fprintf(stderr, "cannot re-read %s for the index\n", table_path.c_str()); exit(1);
+                    }
+                    for (u64 j = 0; j < cnt; j++) index.place(tbuf[j].key, id + j);
+                    id += cnt;
+                }
+                continue;
+            }
             for (u64 id = first; id < last;) {
                 const u64 cnt = std::min<u64>(buf.size(), last - id);
                 const long long off = (long long)sizeof(DPHeader) + (long long)(i0 + (id - first)) * sizeof(FileRec);
@@ -1104,18 +1303,26 @@ int main(int argc, char **argv) {
         return index.insert(k, v, same_key);
     };
     auto maskof = [](int bits) -> u32 { return bits >= 32 ? 0xffffffffu : ((1u << bits) - 1); };
-    auto src_mask = [&](u64 v) -> u32 { u64 src = v >> SRC_SHIFT; return src ? maskof(imps[src - 1].dp) : X.dpmask; };
+    auto src_mask = [&](u64 v) -> u32 { u64 src = v >> SRC_SHIFT; return src && src != TAB_SRC ? maskof(imps[src - 1].dp) : X.dpmask; };
+    // Replay one record: a table record started at a*G + 1*G, so its log is a + b (returned as a, b = 0)
+    auto replay_rec = [&](const FileRec &r, u32 m, bool tab, int restart) {
+        if (!tab) return replay(X, r, m, Pt{C.qx, C.qy, false}, nbits_b_t, false, restart);
+        Replayed e = replay(X, r, m, G, 1, true, 1);
+        if (e.ok) { e.a = addm(e.a, e.b, C.n); e.b = 0; }
+        return e;
+    };
     // Replay both segments in parallel and solve; returns true when k is found.
-    auto resolve = [&](const FileRec &r1, u32 m1, const FileRec &r2, u32 m2) -> bool {
-        if (memcmp(&r1.x, &r2.x, 16) != 0) return false;   // only the low 64 bits matched
+    auto src_restart = [&](u64 v) -> int { u64 src = v >> SRC_SHIFT; return src == TAB_SRC ? 1 : src ? imps[src - 1].restart : X.restart; };
+    auto resolve = [&](const FileRec &r1, u32 m1, bool t1, int rs1, const FileRec &r2, u32 m2) -> bool {
+        if (t1 ? DPIndex::key(r1.x) != DPIndex::key(r2.x) : memcmp(&r1.x, &r2.x, 16) != 0) return false;   // only the fingerprint matched
         if (r1.session == r2.session && r1.walk == r2.walk && r1.rc == r2.rc) return false;   // same DP seen twice
         double len = (double)(r1.dp_gi - r1.start_gi) + (double)(r2.dp_gi - r2.start_gi);
-        printf("\nCollision! Replaying both walks on the CPU (%.3g iterations total)...\n", len);
+        printf("\n%s Replaying both walks on the CPU (%.3g iterations total)...\n", t1 ? "Hit a table entry!" : "Collision!", len);
         fflush(stdout);
         auto t0 = std::chrono::steady_clock::now();
         Replayed e1, e2;
-        std::thread th([&] { e1 = replay(X, r1, m1); });
-        e2 = replay(X, r2, m2);
+        std::thread th([&] { e1 = replay_rec(r1, m1, t1, rs1); });
+        e2 = replay_rec(r2, m2, false, X.restart);
         th.join();
         printf("Replay took %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (!e1.ok || !e2.ok) { fprintf(stderr, "warning: replay did not reproduce a DP\n"); return false; }
@@ -1125,7 +1332,7 @@ int main(int argc, char **argv) {
         return false;
     };
 
-    if (!bench) {
+    if (!bench && !tmode) {
         fdp = fopen(dpfile, "r+b");
         if (fdp) {
             DPHeader h;
@@ -1137,21 +1344,88 @@ int main(int argc, char **argv) {
             while (fread(&r, sizeof r, 1, fdp) == 1) {
                 long long old = index_insert(DPIndex::key(r.x), nrec);
                 if (old >= 0) pending.push_back({(u64)old, r, X.dpmask});
+                if (in_ram) ram_recs.push_back(r);
                 nrec++;
             }
             long long want = (long long)sizeof(DPHeader) + (long long)nrec * sizeof(FileRec);
             if (ftruncate(fileno(fdp), want) != 0) { fprintf(stderr, "cannot truncate %s\n", dpfile); return 1; }
             fseeko(fdp, 0, SEEK_END);
+            nrec_disk = nrec;
             printf("Resumed %llu distinguished points from %s\n", (unsigned long long)nrec, dpfile);
-            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
+            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), is_tab(pr.old), src_restart(pr.old), pr.r, pr.mask)) solved = true;
             pending.clear();
         } else {
             fdp = fopen(dpfile, "w+b");
             if (!fdp) { fprintf(stderr, "cannot write %s\n", dpfile); return 1; }
-            hdr.dp = dp;
+            hdr.dp = dp; hdr.pad = X.restart;
             fwrite(&hdr, sizeof hdr, 1, fdp); fflush(fdp);
         }
     }
+    // ---- precompute table: open (and index) or create
+    TabHeader thdr{}; memcpy(thdr.magic, "ECTAB01", 8);
+    { u128 tc[6] = {C.p, C.a, C.b, C.n, C.gx, C.gy}; memcpy(thdr.curve, tc, sizeof tc); }
+    thdr.table_seed = table_seed; thdr.dp = dp; thdr.recsize = sizeof(TabRec);
+    const std::string sess_path = table_path + ".sessions";
+    if (!table_path.empty()) {
+        auto t0 = std::chrono::steady_clock::now();
+        ftab = fopen(table_path.c_str(), "r+b");
+        if (ftab) {
+            TabHeader h;
+            if (fread(&h, sizeof h, 1, ftab) != 1 || memcmp(&h, &thdr, sizeof h) != 0) {
+                fprintf(stderr, "%s is a table for a different curve, step table or program version\n", table_path.c_str()); return 1;
+            }
+            if (FILE *sf = fopen(sess_path.c_str(), "r")) {
+                char line[64];
+                while (fgets(line, sizeof line, sf)) if (line[0] != '\n') sessions.push_back(strtoull(line, 0, 16));
+                fclose(sf);
+            }
+            struct stat st; fstat(fileno(ftab), &st);
+            const u64 nfile = ((u64)st.st_size - sizeof(TabHeader)) / sizeof(TabRec);
+            printf("Loading table %s: %.3g entries...\n", table_path.c_str(), (double)nfile); fflush(stdout);
+            std::vector<TabRec> buf(1 << 16);
+            u64 i = 0;
+            while (i < nfile) {
+                const size_t got = fread(buf.data(), sizeof(TabRec), std::min<u64>(buf.size(), nfile - i), ftab);
+                if (!got) break;
+                for (size_t j = 0; j < got; j++, i++) {
+                    if (buf[j].sess >= sessions.size()) { fprintf(stderr, "%s: entry %llu names a missing session (is %s complete?)\n", table_path.c_str(), (unsigned long long)i, sess_path.c_str()); return 1; }
+                    tab_n = i;   // records before this one are readable
+                    if (index_insert(buf[j].key, (TAB_SRC << SRC_SHIFT) | i) >= 0) tab_dups++;
+                }
+                if ((i >> 26) != ((i - got) >> 26)) { printf("  %.3g entries indexed\n", (double)i); fflush(stdout); }
+            }
+            tab_n = i;
+            if (ftruncate(fileno(ftab), (off_t)(sizeof(TabHeader) + tab_n * sizeof(TabRec))) != 0) { fprintf(stderr, "cannot truncate %s\n", table_path.c_str()); return 1; }
+            fseeko(ftab, 0, SEEK_END);
+            printf("Table loaded in %.0fs: %.4g entries\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (double)(tab_n - tab_dups));
+        } else {
+            if (!precompute) { fprintf(stderr, "no table at %s: build one with --precompute first\n", table_path.c_str()); return 1; }
+            ftab = fopen(table_path.c_str(), "w+b");
+            if (!ftab || fwrite(&thdr, sizeof thdr, 1, ftab) != 1 || fflush(ftab) != 0) { fprintf(stderr, "cannot write %s\n", table_path.c_str()); return 1; }
+            if (FILE *sf = fopen(sess_path.c_str(), "w")) fclose(sf);
+            printf("New table %s\n", table_path.c_str());
+        }
+        setvbuf(ftab, nullptr, _IOFBF, 1 << 20);
+    }
+    // this run's precompute walks: a new session, recorded before any entry that uses it
+    u64 pre_session = 0; uint16_t pre_sess_idx = 0;
+    if (precompute) {
+        if (sessions.size() >= 65535) { fprintf(stderr, "the table has 65535 sessions; start a new table\n"); return 1; }
+        pre_session = rng() | 1;
+        pre_sess_idx = (uint16_t)sessions.size();
+        sessions.push_back(pre_session);
+        if (!table_path.empty()) {
+            FILE *sf = fopen(sess_path.c_str(), "a");
+            if (!sf || fprintf(sf, "%016llx\n", (unsigned long long)pre_session) < 0 || fflush(sf) != 0 || fsync(fileno(sf)) != 0) {
+                fprintf(stderr, "cannot write %s\n", sess_path.c_str()); return 1;
+            }
+            fclose(sf);
+        }
+    }
+    // Precompute until this many distinct entries (then stop, or idle while waiting for the key)
+    const double tab_limit = table_target;
+    auto tab_entries = [&]() { return (double)(tab_n + (table_ram ? 0 : tab_batch.size()) - tab_dups); };
+
     // Pull in records appended to the import files since the last call (caller holds mtx or is single-threaded).
     auto poll_imports = [&]() {
         // New *.bin files in --import-dir (e.g. a pull from another cluster started after this run)
@@ -1187,6 +1461,7 @@ int main(int argc, char **argv) {
                     im.bad = true; continue;
                 }
                 im.dp = h.dp ? (int)h.dp : dp;
+                im.restart = h.pad ? 1 : 0;
                 if (im.dp != dp)
                     fprintf(stderr, "warning: %s uses --dp %d, this run uses %d: collisions between the two are found only about half the time\n",
                             im.path.c_str(), im.dp, dp);
@@ -1203,7 +1478,7 @@ int main(int argc, char **argv) {
             }
             imported_work += (double)got * pow(2.0, im.dp);
             if (got) { printf("Imported %llu new DPs from %s (%llu total)\n", (unsigned long long)got, im.path.c_str(), (unsigned long long)im.nrec); fflush(stdout); }
-            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
+            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), is_tab(pr.old), src_restart(pr.old), pr.r, pr.mask)) solved = true;
             pending.clear();
         }
     };
@@ -1219,14 +1494,20 @@ int main(int argc, char **argv) {
     u64 total_walks = 0;
     for (size_t di = 0; di < G_N; di++) { dev_steps[di] = 0; dev_dps[di] = 0; total_walks += (u64)devblocks[di] * threads * K; }
     int verified = 0;
+    // Precompute (walks a*G + G, DPs go to the table) until the key arrives, then target phase
+    std::atomic<bool> pre_phase(precompute), paused(false);
+    std::atomic<int> gen(0);   // bumped when the key arrives: workers restart their walks on it
     std::atomic<int> nready(0);   // GPUs done initializing their walks (bench timing starts after all are)
     auto t_start = std::chrono::steady_clock::now();
 
     auto worker = [&](size_t di) {
         const int d = devs[di], nb = devblocks[di];
         CK(cudaSetDevice(d));
-        const u64 dsession = session + (u64)di * 0x9E3779B97F4A7C15ull;   // distinct walks per GPU
+        bool my_pre = pre_phase;
+        int my_gen = gen;
+        u64 dsession = (my_pre ? pre_session : session) + (u64)di * GOLD;   // distinct walks per GPU
         CK(cudaMemcpyToSymbol(cSeed, &dsession, 8));
+        { const int bb = my_pre ? 1 : nbits_b_t; CK(cudaMemcpyToSymbol(cNbitsB, &bb, 4)); }
         const u32 nwalks = (u32)nb * threads * K;
         RTab *dtab; CK(cudaMalloc(&dtab, sizeof(RTab)));
         CK(cudaMemcpy(dtab, htab, sizeof(RTab), cudaMemcpyHostToDevice));
@@ -1237,29 +1518,47 @@ int main(int argc, char **argv) {
         CK(cudaMalloc(&dSG, (size_t)nwalks * 8)); CK(cudaMemset(dSG, 0, (size_t)nwalks * 8));
         CK(cudaMalloc(&dRC, (size_t)nwalks * 4)); CK(cudaMemset(dRC, 0, (size_t)nwalks * 4));
         CK(cudaMalloc(&dTG, TG.size() * 16)); CK(cudaMalloc(&dTQ, TQ.size() * 16));
+        uint4 *dS; CK(cudaMalloc(&dS, (size_t)nwalks * 32));
         CK(cudaMalloc(&dOut, (size_t)cap * sizeof(DPRec))); CK(cudaMalloc(&dCnt, 4));
         CK(cudaMemcpy(dTG, TG.data(), TG.size() * 16, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dTQ, TQ.data(), TQ.size() * 16, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dTQ, (my_pre ? TG : TQ).data(), TQ.size() * 16, cudaMemcpyHostToDevice));
         CK(cudaMemset(dCnt, 0, 4));
-        init_kernel<<<(nwalks + 255) / 256, 256>>>(dX, dY, dTG, dTQ, nwalks);
+        init_kernel<<<(nwalks + 255) / 256, 256>>>(dX, dY, dTG, dTQ, dS, nwalks);
         CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
         nready++;
 
         std::vector<DPRec> hOut;
         std::vector<FileRec> frec;
-        int iters = 8;
+        // launches short enough that their DPs fit the output buffer (about half of it on average)
+        const int max_iters = (int)std::max(1.0, std::min((double)(1 << 20), cap * pow(2.0, dp) / (2.0 * nwalks)));
+        int iters = std::min(8, max_iters);
         u64 iter_base = 0;
         double b_steps = 0, b_time = 0;
         auto w0 = std::chrono::steady_clock::now();
         while (!solved && !stop) {
+            if (my_gen != gen) {   // the key arrived: restart every walk on it
+                std::vector<uint4> tq; { std::lock_guard<std::mutex> lk(mtx); tq = TQ; my_gen = gen; }
+                my_pre = false;
+                dsession = session + (u64)di * GOLD;
+                CK(cudaMemcpyToSymbol(cSeed, &dsession, 8));
+                CK(cudaMemcpyToSymbol(cNbitsB, &nbits_b_t, 4));
+                CK(cudaMemcpy(dTQ, tq.data(), tq.size() * 16, cudaMemcpyHostToDevice));
+                CK(cudaMemset(dCX, 0, (size_t)nwalks * 8)); CK(cudaMemset(dSG, 0, (size_t)nwalks * 8));
+                CK(cudaMemset(dRC, 0, (size_t)nwalks * 4)); CK(cudaMemset(dCnt, 0, 4));
+                iter_base = 0;
+                init_kernel<<<(nwalks + 255) / 256, 256>>>(dX, dY, dTG, dTQ, dS, nwalks);
+                CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+                continue;
+            }
+            if (my_pre && paused) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             auto l0 = std::chrono::steady_clock::now();
-            if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else if (K == 24) launch_walk<24>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else if (K == 32) launch_walk<32>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else if (K == 48) launch_walk<48>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else if (K == 128) launch_walk<128>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else if (K == 256) launch_walk<256>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
-            else launch_walk<64>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 24) launch_walk<24>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 32) launch_walk<32>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 48) launch_walk<48>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 128) launch_walk<128>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 256) launch_walk<256>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
+            else launch_walk<64>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
             CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
             auto l1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(l1 - l0).count();
@@ -1268,6 +1567,9 @@ int main(int argc, char **argv) {
             if (std::chrono::duration<double>(l1 - w0).count() > 2) {   // skip warm-up for the benchmark
                 b_steps += (double)nwalks * iters; b_time += ms / 1000; bench_rate[di] = b_steps / b_time;
             }
+            if (ms < target_ms * 0.5 && iters < (1 << 20)) iters *= 2;
+            else if (ms > target_ms * 2 && iters > 1) iters /= 2;
+            iters = std::min(iters, max_iters);
 
             u32 cnt; CK(cudaMemcpy(&cnt, dCnt, 4, cudaMemcpyDeviceToHost));
             if (cnt) {
@@ -1282,10 +1584,62 @@ int main(int argc, char **argv) {
                 }
                 dev_dps[di] += cnt;
                 std::lock_guard<std::mutex> lk(mtx);
-                if (!bench) { fwrite(frec.data(), sizeof(FileRec), cnt, fdp); fflush(fdp); }
+                if (my_pre) {   // precompute: new distinct DPs become table entries
+                    if (my_gen != gen) continue;   // walks of the old phase: drop
+                    for (u32 i = 0; i < cnt; i++) {
+                        const DPRec &r = hOut[i];
+                        if (verified < verify_dps) {
+                            Replayed e = replay_rec(frec[i], X.dpmask, true, 1);
+                            Pt Xp = e.ok ? pmul(C, e.a, G) : Pt{0, 0, true};
+                            if (!e.ok || Xp.inf || Xp.x != e.x || Xp.y != e.y) { fprintf(stderr, "DP VERIFY FAILED (GPU %d, table)\n", d); exit(1); }
+                            if (++verified == verify_dps) printf("Verified %d table entries by CPU replay\n", verified);
+                        }
+                        if (tab_entries() >= tab_limit || r.dp_gi - r.start_gi > 0xffffffffull) continue;
+                        TabRec t{DPIndex::key(r.x), r.start_gi, (u32)(r.dp_gi - r.start_gi), r.walk, r.rc, pre_sess_idx, (uint16_t)di};
+                        std::vector<TabRec> &dst = table_ram ? tab_v : tab_batch;
+                        const u64 pos = table_ram ? tab_v.size() : tab_n + tab_batch.size();
+                        dst.push_back(t);
+                        if (index_insert(t.key, (TAB_SRC << SRC_SHIFT) | pos) >= 0) { dst.pop_back(); pre_dups++; }
+                    }
+                    if (table_ram) tab_n = tab_v.size();
+                    else if (!tab_batch.empty()) {
+                        if (fwrite(tab_batch.data(), sizeof(TabRec), tab_batch.size(), ftab) != tab_batch.size() || fflush(ftab) != 0) {
+                            fprintf(stderr, "cannot write %s (%s): the table keeps its %llu entries; free disk space and rerun to continue\n",
+                                    table_path.c_str(), strerror(errno), (unsigned long long)tab_n);
+                            __fpurge(ftab);
+                            if (ftruncate(fileno(ftab), (off_t)(sizeof(TabHeader) + tab_n * sizeof(TabRec))) != 0) {}
+                            _exit(1);
+                        }
+                        tab_n += tab_batch.size();
+                        tab_batch.clear();
+                    }
+                    continue;
+                }
+                if (my_gen != gen) continue;
+                if (!bench) {
+                    if (in_ram) ram_recs.insert(ram_recs.end(), frec.begin(), frec.end());
+                    if (!disk_full) {
+                        if (fwrite(frec.data(), sizeof(FileRec), cnt, fdp) == cnt && fflush(fdp) == 0) nrec_disk += cnt;
+                        else {
+                            const int err = errno;
+                            __fpurge(fdp);   // never flush the rest of the failed batch later
+                            // drop any partial record so the file stays a clean prefix of the run
+                            if (ftruncate(fileno(fdp), (off_t)(sizeof(DPHeader) + nrec_disk * sizeof(FileRec))) != 0) {}
+                            if (!in_ram) {
+                                fprintf(stderr, "cannot write %s after %llu DPs (%s): free disk space or raise --dp, then rerun to resume\n",
+                                        dpfile, (unsigned long long)nrec_disk, strerror(err));
+                                exit(1);
+                            }
+                            disk_full = true;
+                            printf("warning: cannot write %s after %llu DPs (%s); continuing from RAM, the file stops growing\n",
+                                   dpfile, (unsigned long long)nrec_disk, strerror(err));
+                            fflush(stdout);
+                        }
+                    }
+                }
                 for (u32 i = 0; i < cnt; i++) {
                     if (verified < verify_dps) {
-                        Replayed e = replay(X, frec[i], X.dpmask);
+                        Replayed e = replay(X, frec[i], X.dpmask, Q, nbits_b_t, false, X.restart);
                         Pt Xp = e.ok ? padd(C, pmul(C, e.a, G), pmul(C, e.b, Q)) : Pt{0, 0, true};
                         if (!e.ok || Xp.inf || Xp.x != e.x || Xp.y != e.y) { fprintf(stderr, "DP VERIFY FAILED (GPU %d)\n", d); exit(1); }
                         if (++verified == verify_dps) printf("Verified %d DPs by CPU replay\n", verified);
@@ -1295,27 +1649,70 @@ int main(int argc, char **argv) {
                     if (old >= 0) pending.push_back({(u64)old, frec[i], X.dpmask});
                 }
                 if (!bench) nrec += cnt;
-                for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
+                for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), is_tab(pr.old), src_restart(pr.old), pr.r, pr.mask)) solved = true;
                 pending.clear();
             }
-            if (ms < target_ms * 0.5 && iters < (1 << 20)) iters *= 2;
-            else if (ms > target_ms * 2 && iters > 1) iters /= 2;
         }
     };
 
+    bool stopped = false, pause_said = false;
+    auto t_key = std::chrono::steady_clock::now();   // when the target phase began
+    // Expected iterations to solve with the table as it is: walk onto a table path
+    // (curve/2 / (entries * 2^dp)), then every walk's run to its next DP (walks * 2^dp).
+    auto table_work = [&](double entries) {
+        const double d = pow(2.0, dp);
+        return (double)C.n / 2 / std::max(1.0, entries * d) + (double)total_walks * d;
+    };
     if (!solved) {
         printf("Walks: %llu over %zu GPU(s) (K=%d), DP bits: %d\n", (unsigned long long)total_walks, G_N, K, dp);
-        printf("Expected work (negation map): ~2^%.2f iterations\n\n", log2(expected));
+        if (precompute)
+            printf("Precomputing%s%s. Ctrl-C stops%s.\n\n", wait_key.empty() ? "" : " until the key appears in ", wait_key.c_str(),
+                   table_ram ? "" : "; the table is saved as it grows");
+        else if (tmode)
+            printf("Solving with the table: ~2^%.2f iterations expected (without it: ~2^%.2f)\n\n",
+                   log2(table_work((double)(tab_n - tab_dups))), log2(expected));
+        else printf("Expected work (negation map): ~2^%.2f iterations\n\n", log2(expected));
         fflush(stdout);
+        if (!bench) signal(SIGINT, on_sigint);
         std::vector<std::thread> threads_v;
         for (size_t di = 0; di < G_N; di++) threads_v.emplace_back(worker, di);
         auto tlast = std::chrono::steady_clock::now(), tlast_imp = tlast;
         auto t_bench = tlast;
         bool bench_started = false;
         while (!solved) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            const bool waiting = pre_phase && !wait_key.empty();
+            std::this_thread::sleep_for(std::chrono::milliseconds(waiting || tmode ? 10 : 200));
             auto now = std::chrono::steady_clock::now();
             double el = std::chrono::duration<double>(now - t_start).count();
+            if (g_sigint) { stopped = true; break; }
+            if (waiting) {   // the key: "qx qy" in decimal, written to a temporary name and renamed
+                std::ifstream kf(wait_key);
+                std::string sx, sy;
+                if (kf && (kf >> sx >> sy)) {
+                    Pt nq{parse_u128(sx), parse_u128(sy), false};
+                    if (!on_curve(C, nq)) { fprintf(stderr, "the key in %s is not on the curve\n", wait_key.c_str()); stopped = true; break; }
+                    t_key = now;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        C.qx = nq.x; C.qy = nq.y; Q = nq; C.has_k = false;
+                        Pt q = Q;
+                        for (int i = 0; i < X.nbits; i++) { TQ[2 * i] = to4(mont(q.x)); TQ[2 * i + 1] = to4(mont(q.y)); q = padd(C, q, q); }
+                        pre_phase = false; paused = false; gen++;
+                    }
+                    printf("\nKey received: Q = (%s, %s)\nTable: %.4g entries; solving, ~2^%.2f iterations expected\n",
+                           sx.c_str(), sy.c_str(), tab_entries(), log2(table_work(tab_entries())));
+                    fflush(stdout);
+                    continue;
+                }
+            }
+            if (pre_phase && !paused) {
+                double have; { std::lock_guard<std::mutex> lk(mtx); have = tab_entries(); }
+                if (have >= tab_limit) {
+                    if (wait_key.empty()) { printf("\nThe table is full (%.4g entries)\n", have); stopped = true; break; }
+                    paused = true;
+                    if (!pause_said) { printf("\nThe table is full (%.4g entries); idling until the key arrives\n", have); fflush(stdout); pause_said = true; }
+                }
+            }
             if (bench && !bench_started && nready == (int)G_N) { bench_started = true; t_bench = now; }
             if (bench && bench_started && std::chrono::duration<double>(now - t_bench).count() > bench) {
                 stop = true;
@@ -1337,7 +1734,27 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> lk(mtx);
                 poll_imports();
             }
-            if (!bench && std::chrono::duration<double>(now - tlast).count() > 5) {
+            if (!bench && tmode && std::chrono::duration<double>(now - tlast).count() > 5) {
+                tlast = now;
+                u64 steps = 0; for (size_t di = 0; di < G_N; di++) steps += dev_steps[di];
+                const double rate = steps / el;
+                if (pre_phase) {
+                    double have; u64 dups; { std::lock_guard<std::mutex> lk(mtx); have = tab_entries(); dups = pre_dups; }
+                    const double w = table_work(have);
+                    printf("[%8.0fs] %.3e it/s | table %.4g entries (%.1f%% of the target), %llu repeats skipped | a solve now: ~2^%.2f it, ~%s\n",
+                           el, rate, have, 100.0 * have / tab_limit, (unsigned long long)dups, log2(w),
+                           (w / std::max(rate, 1.0) < 10 ? std::to_string((int)(w / std::max(rate, 1.0) * 10) / 10.0).substr(0, 3) + " s"
+                            : w / std::max(rate, 1.0) < 120 ? std::to_string((int)(w / std::max(rate, 1.0))) + " s"
+                            : w / std::max(rate, 1.0) < 7200 ? std::to_string((int)(w / std::max(rate, 1.0) / 60)) + " min"
+                            : std::to_string((int)(w / std::max(rate, 1.0) / 3600)) + " h").c_str());
+                } else {
+                    u64 dps = 0; for (size_t di = 0; di < G_N; di++) dps += dev_dps[di];
+                    printf("[%8.1fs since the key] %.3e it/s | %llu DPs\n",
+                           std::chrono::duration<double>(now - t_key).count(), rate, (unsigned long long)dps);
+                }
+                fflush(stdout);
+            }
+            if (!bench && !tmode && std::chrono::duration<double>(now - tlast).count() > 5) {
                 tlast = now;
                 u64 steps = 0, dps = 0;
                 for (size_t di = 0; di < G_N; di++) { steps += dev_steps[di]; dps += dev_dps[di]; }
@@ -1351,9 +1768,23 @@ int main(int argc, char **argv) {
                 fflush(stdout);
             }
         }
+        stop = true;
         for (auto &t : threads_v) t.join();
     }
     if (fdp) fclose(fdp);
+    if (ftab) fclose(ftab);
+    if (stopped && !solved) {
+        if (precompute) {
+            printf("\nStopped. Table: %.4g entries (%llu repeats skipped this run)", tab_entries(), (unsigned long long)pre_dups);
+            if (!table_path.empty()) printf(", saved in %s (run again to add more)", table_path.c_str());
+            printf("\n");
+            return wait_key.empty() ? 0 : 1;
+        }
+        printf("\nStopped.\n");
+        return 130;
+    }
+    if (tmode) printf("\nSolved %.2fs after the key%s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_key).count(),
+                      precompute ? " arrived" : " was loaded");
 
     printf("\n*** SOLVED ***\nk = %s\n", str(answer).c_str());
     Pt chk = pmul(C, answer, G);

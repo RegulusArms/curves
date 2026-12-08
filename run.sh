@@ -6,6 +6,12 @@
 #   ./run.sh <pubkey>                        same, on ECCp-109
 #   ./run.sh <curve> random                  solve a randomly chosen key (practice; the answer is checked)
 #   ./run.sh <curve> next                    build and tune now, wait for 00:00 UTC, then solve the new key
+#   ./run.sh <curve> next ram                same, but precompute a table in RAM while waiting (much faster solve)
+#   ./run.sh <curve> next table              same, with the saved table (loaded now, and extended while waiting)
+#   ./run.sh <curve> table build [N]         build or extend the saved precompute table (Ctrl-C stops; resumable)
+#   ./run.sh <curve> table solve [pubkey|random]   solve a key with the saved table (default: today's key)
+#   ./run.sh <curve> table info              size of the saved table and the solve it gives
+#   ./run.sh -i                              interactive menu for all of the above
 #   ./run.sh list                            the curves, their sizes and today's keys
 #   ./run.sh setup                           detect GPUs, install the toolchain if needed, build, self-test
 #   ./run.sh bench [seconds]                 measure speed and the expected solve time
@@ -24,12 +30,13 @@
 # with RHO_SUBMIT=1 as well, it is signed and posted to ecdlp.live right away.
 # Before solving, walks per thread (--k) and blocks per SM (--bps) are auto-tuned (~1 min, cached in
 # .tune-cache). Skipped when RHO_ARGS sets --k/--bps/--blocks or RHO_TUNE=0; RHO_RETUNE=1 re-measures.
+# Saved tables live in tables/<curve>.bin (RHO_TABLE=/path/file.bin to put one elsewhere, e.g. a big volume).
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,23p' "$0"; exit 1; }
+usage() { sed -n '2,30p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -234,6 +241,163 @@ prepare_next() {
   echo "$(date -u +%H:%M:%S) UTC: new $c key (round $KEY_ROUND): ${line#* }"
 }
 
+# ---------------------------------------------------------------- precompute tables
+TAB_HDR=128 TAB_REC=32   # rho.cu: TabHeader, TabRec
+table_file() { echo "${RHO_TABLE:-tables/$1.bin}"; }
+
+# table_cmd <curve> build [max entries] | info | solve [pubkey|random]
+table_cmd() {
+  local c=$1 sub=${2:-} tp; shift 2 || true
+  CURVE=$c tp=$(table_file "$c")
+  case "$sub" in
+    build)
+      local max=(); [ -n "${1:-}" ] && max=(--table-max "$1")
+      mkdir -p "$(dirname "$tp")"
+      local tmp; tmp=$(mktemp -d)
+      python3 curves.py random "$c" > "$tmp/params.txt"   # any key: precompute does not use it
+      PARAMS=$tmp/params.txt
+      pick_solver; build; autotune --params "$PARAMS"
+      echo "Building $tp (saved as it grows; Ctrl-C stops, run again to continue)"
+      # shellcheck disable=SC2086
+      "$SOLVER" --params "$PARAMS" --table "$tp" --precompute "${max[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$tp.log" || true
+      rm -rf "$tmp"
+      ;;
+    info)
+      [ -f "$tp" ] || die "no table at $tp (build one with: ./run.sh $c table build)"
+      python3 - "$c" "$tp" "$(stat -c %s "$tp")" "$(od -An -t u4 -j 120 -N 4 "$tp" | tr -d ' ')" <<'PY'
+import math, sys, curves
+c, tp, size, dp = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+n = curves.CURVES[c]["n"]
+t = (size - 128) // 32
+plain = math.sqrt(math.pi * n / 4)
+hit = n / 2 / max(1, t * 2 ** dp)
+print(f"{tp}: {t:.4g} entries, DP bits {dp}, {size / 1e9:.1f} GB")
+print(f"walk to a table entry: ~2^{math.log2(hit):.1f} iterations (a solve without the table: ~2^{math.log2(plain):.1f}),")
+print(f"plus every walk's run to its next DP (walks x 2^{dp}); the solver prints the total when it starts")
+PY
+      ;;
+    solve)
+      [ -f "$tp" ] || die "no table at $tp (build one with: ./run.sh $c table build)"
+      setup_key "$c" "$@"
+      if [ -f "$KEYFILE" ]; then echo "Already solved: k = $(cat "$KEYFILE")"; [ -n "${RHO_HANDLE:-}" ] && proof "$RHO_HANDLE"; return 0; fi
+      pick_solver; build; autotune --params "$PARAMS"
+      echo "Working directory for this key: $RUNDIR"
+      # shellcheck disable=SC2086
+      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$DPFILE" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+      if [ -f "$KEYFILE" ] && [ -n "${RHO_HANDLE:-}" ]; then echo; proof "$RHO_HANDLE"; fi
+      ;;
+    *) die "use: ./run.sh $c table build [max entries] | info | solve [pubkey|random]" ;;
+  esac
+}
+
+# next_armed <curve> ram|table: start the solver now, precomputing (into RAM, or extending the saved
+# table) until the 00:00 UTC key arrives; it then switches to that key in the same process, and the
+# answer is signed (and posted with RHO_SUBMIT=1) the moment it is written.
+next_armed() {
+  local c=$1 how=$2 tp dir pid st=0 tabargs
+  [ -n "${RHO_SUBMIT:-}" ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT=1 needs RHO_HANDLE=<name>"
+  tp=$(table_file "$c")
+  if [ "$how" = table ]; then
+    [ -f "$tp" ] || die "no table at $tp (build one with: ./run.sh $c table build, or use: ./run.sh $c next ram)"
+    tabargs=(--table "$tp")
+  else tabargs=(--table-ram); fi
+  dir=runs/next-$c
+  rm -rf "$dir"; mkdir -p "$dir"
+  python3 curves.py random "$c" > "$dir/params.txt"   # placeholder key: precompute does not use it
+  CURVE=$c PARAMS=$dir/params.txt
+  pick_solver; build; autotune --params "$PARAMS"
+  echo "Armed for $c${RHO_HANDLE:+ (will $([ "${RHO_SUBMIT:-0}" = 1 ] && echo submit || echo print the proof) as $RHO_HANDLE)}: precomputing until the 00:00 UTC key"
+  # shellcheck disable=SC2086
+  local hours; hours=$(python3 -c "import time; print(round(((-time.time()) % 86400) / 3600, 2))")
+  [ "$how" = ram ] && tabargs+=(--table-hours "$hours")
+  "$SOLVER" --params "$PARAMS" "${tabargs[@]}" --precompute --wait-key "$dir/key.in" --dpfile "$dir/dps.bin" \
+    "${TUNE_ARGS[@]}" ${RHO_ARGS:-} > >(tee -a "$dir/rho.log") 2>&1 &
+  pid=$!
+  local sub=(); [ "${RHO_SUBMIT:-0}" = 1 ] && sub=(--submit)
+  python3 curves.py arm "$c" --keyfile "$dir/key.in" --answer "$dir/dps.bin.key" --pid "$pid" \
+    ${RHO_HANDLE:+--handle "$RHO_HANDLE"} "${sub[@]}" ${RHO_NEXT_ROUND:+--round "$RHO_NEXT_ROUND"} 2>&1 | tee -a "$dir/submission.log" || st=$?
+  kill -INT "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  if [ -f "$dir/key.in.round" ]; then   # file the result like any other key, under runs/<qx>
+    local rnd key; read -r rnd key < "$dir/key.in.round"
+    KEY_ROUND=$rnd setup_key "$c" "$key" > /dev/null
+    [ -f "$dir/dps.bin.key" ] && cp "$dir/dps.bin.key" "$KEYFILE"
+    cp "$dir/rho.log" "$RUNDIR/rho.log"; [ -f "$dir/submission.log" ] && cp "$dir/submission.log" "$RUNDIR/"
+    echo "Saved under $RUNDIR"
+  fi
+  return "$st"
+}
+
+# ---------------------------------------------------------------- interactive menu
+interactive() {
+  local curve=${RHO_CURVE:-ecdlp-96} handle=${RHO_HANDLE:-} submit=${RHO_SUBMIT:-0} ch key tp
+  trap 'echo' INT   # Ctrl-C stops the task that is running, not the menu
+  run() { RHO_HANDLE=$handle RHO_SUBMIT=$submit "$0" "$@" || true; echo; read -r -p "Press Enter for the menu " _ || true; }
+  ask_key() {   # sets key: today | random | a public key
+    echo "  1) today's key from ecdlp.live   2) a random key (practice)   3) a public key I paste"
+    read -r -p "  key> " ch || return 1
+    case "$ch" in
+      1) key="" ;; 2) key=random ;;
+      3) read -r -p "  public key (hex 02.., 03.., 04.. or X,Y): " key || return 1; [ -n "$key" ] || return 1 ;;
+      *) return 1 ;;
+    esac
+  }
+  while true; do
+    tp=$(table_file "$curve")
+    echo
+    echo "================ curves ================"
+    echo " curve:   $curve"
+    if [ -f "$tp" ]; then
+      echo " table:   $tp, $(( ($(stat -c %s "$tp") - TAB_HDR) / TAB_REC )) entries"
+    else echo " table:   none saved ($tp)"; fi
+    echo " handle:  ${handle:-(not set: solutions are not signed)}   submit to ecdlp.live: $([ "$submit" = 1 ] && echo YES || echo no)"
+    echo "----------------------------------------"
+    echo "  1) choose the curve"
+    echo "  2) solve a key now (today's, a random one, or one you paste)"
+    echo "  3) midnight run: wait for 00:00 UTC, solve, sign/submit"
+    echo "  4) build or extend the saved table (Ctrl-C stops; it resumes later)"
+    echo "  5) solve a key with the saved table"
+    echo "  6) table info"
+    echo "  7) set the handle and whether to submit"
+    echo "  8) benchmark / re-tune this machine"
+    echo "  9) list the curves and today's keys"
+    echo "  q) quit"
+    read -r -p "> " ch || break
+    case "$ch" in
+      1) echo "$CURVE_IDS" | tr ' ' '\n' | grep . | nl -w3 -s') '
+         read -r -p "curve number or name> " ch || continue
+         if [[ "$ch" =~ ^[0-9]+$ ]]; then ch=$(echo "$CURVE_IDS" | tr ' ' '\n' | grep . | sed -n "${ch}p"); fi
+         if [[ "$CURVE_IDS" == *" ${ch,,} "* ]]; then curve=${ch,,}; else echo "unknown curve"; fi ;;
+      2) ask_key || continue; if [ -n "$key" ]; then run "$curve" $key; else run "$curve"; fi ;;
+      3) echo "  While it waits, the GPUs precompute a table so the solve is fast:"
+         echo "  1) build a table in RAM while waiting (recommended when there is no saved table)"
+         echo "  2) load the saved table and keep extending it while waiting"
+         echo "  3) no table: plain solve after 00:00"
+         read -r -p "  how> " ch || continue
+         [ -z "$handle" ] && echo "  note: no handle set, so the solution will not be signed or submitted"
+         if [ "$submit" = 1 ]; then
+           read -r -p "  This posts the solution to ecdlp.live as $handle. Type yes to continue: " key || continue
+           [ "$key" = yes ] || continue
+         fi
+         case "$ch" in 1) run "$curve" next ram ;; 2) run "$curve" next table ;; 3) run "$curve" next ;; esac ;;
+      4) read -r -p "  stop at how many entries (Enter: as many as fit)? " key || continue
+         run "$curve" table build $key ;;
+      5) ask_key || continue; if [ -n "$key" ]; then run "$curve" table solve $key; else run "$curve" table solve; fi ;;
+      6) run "$curve" table info ;;
+      7) read -r -p "  handle (1-15 letters, digits or _; empty: none) [$handle]: " key || continue
+         [ -n "$key" ] && handle=$key
+         read -r -p "  submit solutions to ecdlp.live automatically? (y/n) [$([ "$submit" = 1 ] && echo y || echo n)]: " key || continue
+         case "$key" in y|Y|yes) submit=1 ;; n|N|no) submit=0 ;; esac
+         [ "$submit" = 1 ] && [ -z "$handle" ] && { echo "  submitting needs a handle"; submit=0; } ;;
+      8) echo "  1) benchmark (~15 s)   2) re-tune (~1 min)"; read -r -p "  > " ch || continue
+         case "$ch" in 1) run bench ;; 2) run tune ;; esac ;;
+      9) run list ;;
+      q|Q|quit|exit) break ;;
+    esac
+  done
+  trap - INT
+}
+
 command -v python3 >/dev/null || die "python3 is required"
 
 # ---------------------------------------------------------------- auto-tuning
@@ -385,7 +549,16 @@ case "${1:-}" in
     MSG=$2 R=$3 S=$4; shift 4; setup_key "$@"
     python3 ecdsa.py verify --params "$PARAMS" -m "$MSG" --r "$R" --s "$S"
     ;;
+  -i|--interactive|menu)
+    interactive
+    ;;
   *)
+    if [ $# -ge 2 ] && [ "${2,,}" = table ] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then
+      table_cmd "${1,,}" "${@:3}"; exit $?
+    fi
+    if [ $# -ge 3 ] && [ "${2,,}" = next ] && [[ "${3,,}" =~ ^(ram|table)$ ]] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then
+      next_armed "${1,,}" "${3,,}"; exit $?
+    fi
     if [ $# -ge 2 ] && [ "${2,,}" = next ] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then
       prepare_next "${1,,}"
       set -- "${NEXT_ARGS[@]}"

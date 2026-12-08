@@ -18,3 +18,4 @@ rho
 .build-config
 .venv-cuda/
 .tune-cache
+tables/

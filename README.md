@@ -45,6 +45,7 @@ Rho is random, so a real run can be shorter or longer than the expected work:
 RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-80 next
                                      # build and tune now, wait for 00:00 UTC, solve the new key, post it
 ./run.sh proof <handle> ecdlp-80     # once solved: the ecdlp.live submission signature
+./run.sh -i                          # interactive menu for everything here and below
 ```
 
 - **Another key:** `./run.sh <curve> <pubkey>`. A bare `./run.sh <pubkey>` means ECCp-109. The
@@ -79,6 +80,60 @@ Progress for each key is kept under `runs/<qx>/`:
 | `dps.bin.key` | the private key, once found |
 
 `runs/` is in `.gitignore`.
+
+## Precompute tables (the fast way to do the daily keys)
+
+The curves stay the same every day; only the key changes. Walks that start at a known multiple of
+G and end at a DP give a **table** of points whose logs are known. A walk from today's key that
+lands on one of those paths reaches the same DP, which gives the key. This is the precomputed-rho
+method of Bernstein and Lange, and it is how a daily ECDLP-96 is solved in seconds. The tables
+are used like this:
+
+```bash
+./run.sh ecdlp-96 table build              # build or extend tables/ecdlp-96.bin; Ctrl-C stops, rerun continues
+./run.sh ecdlp-96 table build 1e9          # ... stopping at 1e9 entries
+./run.sh ecdlp-96 table info               # its size and what a solve costs with it
+./run.sh ecdlp-96 table solve random       # practice: solve a random key with it
+./run.sh ecdlp-96 table solve <pubkey>     # any key on the curve (none given: today's key)
+RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-96 next table
+                                           # load the saved table, extend it until 00:00 UTC, solve, post
+RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-96 next ram
+                                           # no saved table: build one in RAM until 00:00 UTC, solve, post
+```
+
+How the midnight modes work:
+- **The solver is already running when the key arrives.** It has the GPUs set up and the table in
+  RAM, and has been adding to the table. `curves.py arm` fetches the drand round, computes the key
+  and hands it to the solver in a file. The solver restarts its walks on the key in the same process.
+- **The answer is signed and posted the moment it is written,** with no second program to start.
+- **The rehearsal in this repo:** on one RTX 3090 with an ECDLP-64 table built in RAM for 40 s,
+  the key was solved 0.19 s after it was handed over.
+- **The result is filed like any other key,** under `runs/<qx>/`.
+
+The table on disk, and what to know about it:
+- **Format:** each entry is 32 bytes in `tables/<curve>.bin`, saved as it is built. The
+  `.sessions` file next to it is needed too, so copy both.
+- **A table is tied to its curve, the program's step table and its DP rule.** A table built by an
+  older version of `rho` is refused.
+- **To put tables elsewhere,** for example on a big volume: `RHO_TABLE=/workspace/ecdlp-96.bin`.
+- **RAM:** the index takes 8 bytes per entry. A `next ram` table also keeps its entries in RAM,
+  at 40 bytes per entry in all.
+- **Default size:** without a limit, a table may grow to what fits in 70% of RAM and, for a file,
+  in 90% of the free disk.
+- **The DP rule is chosen when a table is created,** to give the fastest solve for that size
+  (`next ram`: for the time left until midnight).
+- **Trade-off:** solve work ≈ (n/2) / (entries × 2^dp) + walks × 2^dp, so a bigger table gives
+  a faster solve. The solver prints this estimate as the table grows ("a solve now: ...").
+
+Rough sizes for ECDLP-96 on 16 × RTX 5090 (estimates, not yet measured):
+
+| Entries | Disk | RAM | Precompute | Solve (compute) |
+|---|---|---|---|---|
+| 1e9 | 32 GB | 8 GB | ~4 h | ~2 min |
+| 1e10 | 320 GB | 80 GB | ~12–16 h | ~35 s |
+
+Fewer, faster walks make table solves faster, because every walk must reach a DP. The
+auto-tuner still optimises for a plain solve, so try `RHO_ARGS="--k 16 --bps 1"`.
 
 ## Running on RunPod
 
@@ -180,6 +235,7 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 | `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
 | `RHO_ARGS="--index-gb N"` | RAM for the DP index (default: enough for 3× the expected DPs, at most 60% of RAM). See "Disk and RAM" below. |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
+| `RHO_TABLE=/path/file.bin` | where the saved precompute table is (default `tables/<curve>.bin`) |
 | `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
 | `NVCC_PATH=/path/to/nvcc` | use this compiler |
 | `REMOTE_DIR=/path` | project location on the remote machine, for `pull` |
@@ -206,6 +262,13 @@ RAM holds only an index of 8 bytes per DP. It is allocated once at startup, size
 expected number of DPs (99.8% of runs) and capped at 60% of RAM. If it fills anyway, it is
 rebuilt 1.5× larger by re-reading the DP files, without holding two copies in memory.
 The machine that merges the other machines' DPs needs this disk and RAM for the whole run's DPs.
+
+When the 48-byte records also fit in RAM (with 20% to spare), the run keeps its own records
+in RAM as well. If the disk then fills, the run prints a warning and carries on from RAM. The
+file stops growing but stays clean, so a later resume or `pull` sees only the part already
+written. RunPod's container disk is small (often 20–50 GB), and a short run on 16 GPUs at a
+low dp can outgrow it: ECDLP-96 at dp 18 writes about 46 GB on average. The run prints the
+free space at startup if it may not be enough.
 
 ## Benchmarks: RTX 3090
 

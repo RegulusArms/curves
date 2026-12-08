@@ -11,6 +11,7 @@
 #   ./run.sh <curve> table build [N]         build or extend the saved precompute table (Ctrl-C stops; resumable)
 #   ./run.sh <curve> table solve [pubkey|random]   solve a key with the saved table (default: today's key)
 #   ./run.sh <curve> table info              size of the saved table and the solve it gives
+#   ./run.sh <curve> table test [N]          solve N random keys in a row with the table loaded once (default 10)
 #   ./run.sh <curve> table upload|download|remote   share saved tables via GitHub releases (tables.py)
 #   ./run.sh -i                              interactive menu for all of the above
 #   ./run.sh list                            the curves, their sizes and today's keys
@@ -37,7 +38,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,31p' "$0"; exit 1; }
+usage() { sed -n '2,32p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -287,6 +288,17 @@ PY
       "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$DPFILE" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
       if [ -f "$KEYFILE" ] && [ -n "${RHO_HANDLE:-}" ]; then echo; proof "$RHO_HANDLE"; fi
       ;;
+    test)   # [N]: N random keys one after another, the table loaded once
+      [ -f "$tp" ] || die "no table at $tp (build one with: ./run.sh $c table build)"
+      local n=${1:-10} tmp; tmp=$(mktemp -d)
+      python3 curves.py random "$c" > "$tmp/params.txt"
+      PARAMS=$tmp/params.txt
+      pick_solver; build; autotune --params "$PARAMS"
+      # shellcheck disable=SC2086
+      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$tmp/dps.bin" --random-keys "$n" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 \
+        | grep -vE '^\[|^Hit a table|^Collision|^Replay|^$' || true
+      rm -rf "$tmp"
+      ;;
     upload)
       [ -f "$tp" ] || die "no table at $tp"
       if pgrep -f -- "--table $tp" > /dev/null; then die "$tp is in use by a running solver; stop it first (Ctrl-C keeps the table)"; fi
@@ -299,7 +311,7 @@ PY
     remote)
       python3 tables.py list "$c"
       ;;
-    *) die "use: ./run.sh $c table build [max entries] | info | solve [pubkey|random] | upload | download [tag] | remote" ;;
+    *) die "use: ./run.sh $c table build [max entries] | info | solve [pubkey|random] | test [N] | upload | download [tag] | remote" ;;
   esac
 }
 
@@ -343,7 +355,7 @@ next_armed() {
 
 # ---------------------------------------------------------------- interactive menu
 interactive() {
-  local curve=${RHO_CURVE:-ecdlp-96} handle=${RHO_HANDLE:-} submit=${RHO_SUBMIT:-0} ch key tp
+  local curve=${RHO_CURVE:-ecdlp-96} handle=${RHO_HANDLE:-Regulus} submit=${RHO_SUBMIT:-0} ch key tp
   trap 'echo' INT   # Ctrl-C stops the task that is running, not the menu
   run() { RHO_HANDLE=$handle RHO_SUBMIT=$submit "$0" "$@" || true; echo; read -r -p "Press Enter for the menu " _ || true; }
   ask_key() {   # sets key: today | random | a public key
@@ -396,7 +408,13 @@ interactive() {
          case "$ch" in 1) run "$curve" next ram ;; 2) run "$curve" next table ;; 3) run "$curve" next ;; esac ;;
       4) read -r -p "  stop at how many entries (Enter: as many as fit)? " key || continue
          run "$curve" table build $key ;;
-      5) ask_key || continue; if [ -n "$key" ]; then run "$curve" table solve $key; else run "$curve" table solve; fi ;;
+      5) echo "  1) today's key   2) a key I paste   3) many random keys in a row (the table stays loaded)"
+         read -r -p "  > " ch || continue
+         case "$ch" in
+           1) run "$curve" table solve ;;
+           2) read -r -p "  public key: " key || continue; [ -n "$key" ] && run "$curve" table solve $key ;;
+           3) read -r -p "  how many keys [10]? " key || continue; run "$curve" table test "${key:-10}" ;;
+         esac ;;
       6) run "$curve" table info; run "$curve" table remote ;;
       u|U) run "$curve" table upload ;;
       d|D) run "$curve" table download ;;

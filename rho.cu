@@ -901,6 +901,7 @@ int main(int argc, char **argv) {
     double target_ms = 400, bench = 0, index_gb = 0, table_max = 0, table_hours = 0;
     std::string table_path, wait_key;
     bool table_ram = false, precompute = false, ms_set = false;
+    int random_keys = 0;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
         auto next = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", s.c_str()); exit(1); } return argv[++i]; };
@@ -925,6 +926,7 @@ int main(int argc, char **argv) {
         else if (s == "--precompute") precompute = true;
         else if (s == "--table-max") table_max = atof(next());
         else if (s == "--table-hours") table_hours = atof(next());
+        else if (s == "--random-keys") random_keys = atoi(next());
         else if (s == "--wait-key") wait_key = next();
         else {
             printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|24|32|48|64|128|256]\n"
@@ -938,6 +940,7 @@ int main(int argc, char **argv) {
                    "          --precompute        add to the table instead of solving; Ctrl-C stops (a file table is kept)\n"
                    "          --table-max N       stop adding at N entries (default: what fits in RAM, and on disk for a file)\n"
                    "          --table-hours H     the time there is to build it (picks the DP rule; default: unlimited)\n"
+                   "          --random-keys N     with --table FILE: solve N random keys one after another, table loaded once\n"
                    "          --wait-key FILE     precompute until FILE appears (\"qx qy\" in decimal), then solve that key\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
                    "'gx ...', 'gy ...', 'qx ...', 'qy ...' (decimal), optional 'k ...' for testing.\n", argv[0]);
@@ -953,6 +956,7 @@ int main(int argc, char **argv) {
     if (precompute && !tmode) { fprintf(stderr, "--precompute needs --table FILE or --table-ram\n"); return 1; }
     if (!wait_key.empty() && !precompute) { fprintf(stderr, "--wait-key needs --precompute\n"); return 1; }
     if (tmode && bench) { fprintf(stderr, "--bench does not use a table\n"); return 1; }
+    if (random_keys && (table_path.empty() || precompute)) { fprintf(stderr, "--random-keys needs --table FILE (and no --precompute)\n"); return 1; }
     if (tmode && !imports.empty()) { fprintf(stderr, "--import does not work with a table\n"); return 1; }
     // An existing table fixes the DP rule (its walks end at its DPs)
     if (!table_path.empty()) {
@@ -988,6 +992,13 @@ int main(int argc, char **argv) {
     X.restart = restart_mode;
     Curve &C = X.C;
     C = params ? load_params(params) : eccp109();
+    std::mt19937_64 krng(std::random_device{}() ^ ((u64)std::random_device{}() << 32));
+    auto rand_key = [&]() { u128 r; do { r = (((u128)krng() << 64) | krng()) % C.n; } while (r < 2); return r; };
+    if (random_keys) {   // the params file's key is not used: each test key is made here
+        Pt g0{C.gx, C.gy, false};
+        C.k_known = rand_key(); C.has_k = true;
+        Pt q0 = pmul(C, C.k_known, g0); C.qx = q0.x; C.qy = q0.y;
+    }
     Pt G{C.gx, C.gy, false}, Q{C.qx, C.qy, false};
     if (bitlen(C.p) > 110 || bitlen(C.n) > 124 || !(C.p & 1)) { fprintf(stderr, "p must be odd and at most 110 bits (packed walk state), n at most 124 bits\n"); return 1; }
     if (!on_curve(C, G) || !on_curve(C, Q)) { fprintf(stderr, "G or Q not on curve\n"); return 1; }
@@ -1210,6 +1221,7 @@ int main(int argc, char **argv) {
     struct Pend { u64 old; FileRec r; u32 mask; };   // existing index value, new record and its DP mask
     std::vector<Pend> pending;
     u128 answer = 0;
+    int last_hit = 0;   // how the last key was found: 0 its own walks collided, 1 table entry, 2 an earlier test key's DP
     std::atomic<bool> solved(false), stop(false);
     std::mutex mtx;   // guards index, nrec, fdp, pending, answer, verified
 
@@ -1305,7 +1317,19 @@ int main(int argc, char **argv) {
     auto maskof = [](int bits) -> u32 { return bits >= 32 ? 0xffffffffu : ((1u << bits) - 1); };
     auto src_mask = [&](u64 v) -> u32 { u64 src = v >> SRC_SHIFT; return src && src != TAB_SRC ? maskof(imps[src - 1].dp) : X.dpmask; };
     // Replay one record: a table record started at a*G + 1*G, so its log is a + b (returned as a, b = 0)
+    // Keys solved earlier in this process (--random-keys): their walks' DPs have known logs too
+    struct Solved { u64 base; Pt q; u128 k; };
+    std::vector<Solved> solved_keys;
     auto replay_rec = [&](const FileRec &r, u32 m, bool tab, int restart) {
+        for (const Solved &sk : solved_keys) {
+            bool mine = false;
+            for (size_t di = 0; di < devs.size() && !mine; di++) mine = r.session == sk.base + (u64)di * GOLD;
+            if (!tab && mine) {
+                Replayed e = replay(X, r, m, sk.q, nbits_b_t, false, restart);
+                if (e.ok) { e.a = addm(e.a, mulm(e.b, sk.k, C.n), C.n); e.b = 0; }
+                return e;
+            }
+        }
         if (!tab) return replay(X, r, m, Pt{C.qx, C.qy, false}, nbits_b_t, false, restart);
         Replayed e = replay(X, r, m, G, 1, true, 1);
         if (e.ok) { e.a = addm(e.a, e.b, C.n); e.b = 0; }
@@ -1327,7 +1351,7 @@ int main(int argc, char **argv) {
         printf("Replay took %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (!e1.ok || !e2.ok) { fprintf(stderr, "warning: replay did not reproduce a DP\n"); return false; }
         u128 k;
-        if (try_solve(C, e1, e2, k)) { answer = k; return true; }
+        if (try_solve(C, e1, e2, k)) { answer = k; last_hit = t1 ? 1 : e1.b == 0 ? 2 : 0; return true; }
         fprintf(stderr, "warning: degenerate collision, continuing\n");
         return false;
     };
@@ -1535,11 +1559,12 @@ int main(int argc, char **argv) {
         u64 iter_base = 0;
         double b_steps = 0, b_time = 0;
         auto w0 = std::chrono::steady_clock::now();
-        while (!solved && !stop) {
+        while (!stop && !(solved && !random_keys)) {
             if (my_gen != gen) {   // the key arrived: restart every walk on it
-                std::vector<uint4> tq; { std::lock_guard<std::mutex> lk(mtx); tq = TQ; my_gen = gen; }
+                std::vector<uint4> tq; u64 base;
+                { std::lock_guard<std::mutex> lk(mtx); tq = TQ; my_gen = gen; base = session; }
                 my_pre = false;
-                dsession = session + (u64)di * GOLD;
+                dsession = base + (u64)di * GOLD;
                 CK(cudaMemcpyToSymbol(cSeed, &dsession, 8));
                 CK(cudaMemcpyToSymbol(cNbitsB, &nbits_b_t, 4));
                 CK(cudaMemcpy(dTQ, tq.data(), tq.size() * 16, cudaMemcpyHostToDevice));
@@ -1551,6 +1576,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (my_pre && paused) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+            if (solved) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }   // next test key coming
             auto l0 = std::chrono::steady_clock::now();
             if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
             else if (K == 24) launch_walk<24>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dS, dtab, iters, iter_base, dOut, dCnt, cap);
@@ -1679,7 +1705,31 @@ int main(int argc, char **argv) {
         auto tlast = std::chrono::steady_clock::now(), tlast_imp = tlast;
         auto t_bench = tlast;
         bool bench_started = false;
-        while (!solved) {
+        int rk_done = 0, rk_tab = 0;
+        std::vector<double> rk_times;
+        while (true) {
+            if (solved && random_keys) {   // record this test key, then hand out the next one
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_key).count();
+                std::lock_guard<std::mutex> lk(mtx);
+                const bool ok = answer == C.k_known;
+                rk_done++; rk_times.push_back(dt); rk_tab += last_hit == 1;
+                printf("key %d/%d: %s in %.2fs (%s)\n", rk_done, random_keys, ok ? "solved" : "WRONG ANSWER", dt,
+                       last_hit == 1 ? "table hit" : last_hit == 2 ? "hit a DP of an earlier test key" : "collision between its own walks");
+                fflush(stdout);
+                if (!ok) { fprintf(stderr, "wrong answer: got %s, expected %s\n", str(answer).c_str(), str(C.k_known).c_str()); return 1; }
+                solved_keys.push_back({session, Q, answer});
+                if (rk_done == random_keys) break;
+                C.k_known = rand_key();
+                Q = pmul(C, C.k_known, G); C.qx = Q.x; C.qy = Q.y;
+                Pt q = Q;
+                for (int i = 0; i < X.nbits; i++) { TQ[2 * i] = to4(mont(q.x)); TQ[2 * i + 1] = to4(mont(q.y)); q = padd(C, q, q); }
+                session = rng();
+                gen++;
+                t_key = std::chrono::steady_clock::now();
+                solved = false;
+                continue;
+            }
+            if (solved) break;
             const bool waiting = pre_phase && !wait_key.empty();
             std::this_thread::sleep_for(std::chrono::milliseconds(waiting || tmode ? 10 : 200));
             auto now = std::chrono::steady_clock::now();
@@ -1770,6 +1820,13 @@ int main(int argc, char **argv) {
         }
         stop = true;
         for (auto &t : threads_v) t.join();
+        if (random_keys && rk_done == random_keys) {
+            std::vector<double> v = rk_times; std::sort(v.begin(), v.end());
+            double sum = 0; for (double x : v) sum += x;
+            printf("\n%d random keys, all correct: average %.2fs, median %.2fs, fastest %.2fs, slowest %.2fs; %d by table hits\n",
+                   rk_done, sum / rk_done, v[v.size() / 2], v.front(), v.back(), rk_tab);
+            return 0;
+        }
     }
     if (fdp) fclose(fdp);
     if (ftab) fclose(ftab);

@@ -42,7 +42,7 @@ Rho is random, so a real run can be shorter or longer than the expected work:
 ./run.sh bench                       # speed and expected solve time
 ./run.sh ecdlp-80                    # solve today's ecdlp-80 key (Ctrl-C and re-run to resume)
 ./run.sh ecdlp-64 random             # practice: solve a random key and check the answer
-RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-80 next
+RHO_HANDLE=Regulus RHO_SUBMIT=1 ./run.sh ecdlp-80 next
                                      # build and tune now, wait for 00:00 UTC, solve the new key, post it
 ./run.sh proof <handle> ecdlp-80     # once solved: the ecdlp.live submission signature
 ./run.sh -i                          # interactive menu for everything here and below
@@ -95,9 +95,11 @@ are used like this:
 ./run.sh ecdlp-96 table info               # its size and what a solve costs with it
 ./run.sh ecdlp-96 table solve random       # practice: solve a random key with it
 ./run.sh ecdlp-96 table solve <pubkey>     # any key on the curve (none given: today's key)
-RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-96 next table
+./run.sh ecdlp-96 table test 50            # 50 random keys in a row; the table is loaded once
+                                           # (and each solved key's DPs then help the next keys)
+RHO_HANDLE=Regulus RHO_SUBMIT=1 ./run.sh ecdlp-96 next table
                                            # load the saved table, extend it until 00:00 UTC, solve, post
-RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-96 next ram
+RHO_HANDLE=Regulus RHO_SUBMIT=1 ./run.sh ecdlp-96 next ram
                                            # no saved table: build one in RAM until 00:00 UTC, solve, post
 ```
 
@@ -379,6 +381,40 @@ machine. The solver prints its walk count at startup.
 
 Always pass `--dp 25` explicitly. Without it, the solver picks dp from the walk count (24 on
 16 × 5090, 25–29 on single GPUs), and a run must use the same dp as the other machines.
+
+## Time to break one key, every curve
+
+Average time for a plain Pollard rho solve (no precompute table), from the measured speeds:
+RTX 3090 8.2·10^9 it/s, RTX 5090 1.82·10^10, B300 3.21·10^10. Time = expected work / speed.
+
+| Curve | Expected work | RTX 3090 | RTX 5090 | B300 | 16 × RTX 3090 | 16 × RTX 5090 | 16 × B300 | 46,000 × B300 (theoretical) |
+|---|---|---|---|---|---|---|---|---|
+| ecdlp-36 | 2^17.8 | < 1 ms | < 1 ms | < 1 ms | < 1 ms | < 1 ms | < 1 ms | < 1 ms |
+| ecdlp-52 | 2^25.8 | 7 ms | 3 ms | 2 ms | < 1 ms | < 1 ms | < 1 ms | < 1 ms |
+| ecdlp-64 | 2^31.8 | 464 ms | 209 ms | 119 ms | 29 ms | 13 ms | 7 ms | < 1 ms |
+| ecdlp-80 | 2^39.8 | 119 s | 54 s | 30 s | 7.4 s | 3.3 s | 1.9 s | < 1 ms |
+| ecdlp-96 | 2^47.8 | 8.5 h | 3.8 h | 2.2 h | 32 min | 14 min | 8 min | 169 ms |
+| eccp-109 | 2^54.2 | 30 days | 13 days | 7.6 days | 45 h | 20 h | 11 h | 14 s |
+| secp112r1 | 2^55.7 | 83 days | 38 days | 21 days | 5.2 days | 2.4 days | 32 h | 40 s |
+| curve125 | 2^61.3 | 11 years | 5 years | 3 years | 255 days | 115 days | 65 days | 33 min |
+| eccp-131 | 2^64.9 | 135 years | 61 years | 34 years | 8 years | 4 years | 2 years | 6.6 h |
+
+- **These are averages.** A run is about as likely to end before the average as after it. About
+  1 run in 10 takes more than 1.7× the average, and 1 in 100 more than 2.4×.
+- **Not included:**
+  - **Startup:** building, tuning and setting up the walks take seconds to minutes. On the small
+    curves this is nearly all of the real time.
+  - **Detection delay:** every walk has to reach a DP before a collision can be seen.
+  - **Precompute tables,** which make the daily keys much faster than this table shows.
+- **Speeds were measured on ECCp-109,** whose 109-bit prime fits the current 4-limb arithmetic.
+  secp112r1, Curve125 and ECCp-131 need wider arithmetic that isn't built yet. Expect them to run
+  slower than shown, perhaps half to two-thirds of the speed.
+- **16 GPUs are assumed to scale linearly** from one. The 16 × RTX 5090 run confirmed this for
+  that card, at 2.92·10^11 it/s. The 16 × RTX 3090 and 16 × B300 columns are not measured.
+- **Last column: a theoretical 65 MW datacenter.** It assumes 46,000 B300s (about 1.4 kW each
+  with cooling and networking) at the single-B300 speed, scaling perfectly, for 1.48·10^15 it/s.
+  At that scale the detection delay and the merging of 46,000 GPUs' DPs would dominate the
+  shorter solves. Even so, ECCp-131 falls in hours.
 
 ## Estimates: 16 × RTX 5090 vs 16 × B300
 

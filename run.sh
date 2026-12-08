@@ -198,13 +198,23 @@ case "${1:-}" in
       [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /curves, /workspace/curves, ~/curves); set REMOTE_DIR=/path"
     fi
     remote="$REMOTE_DIR/$DPFILE"
-    name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -c 'A-Za-z0-9._-' '_')
+    name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -d '\n' | tr -c 'A-Za-z0-9._-' '_')
     dest="$RUNDIR/imports/$name.bin"
     mkdir -p "$RUNDIR/imports"
     echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-30}s (Ctrl-C to stop)"
     while true; do
       have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
-      if size=$($SSH_CMD "stat -c %s '$remote'" 2>/dev/null) && [ "$size" -ge $HDR_SIZE ] 2>/dev/null; then
+      # one connection: file size on the first line, then the remote key if it has been found
+      info=$($SSH_CMD "stat -c %s '$remote' 2>/dev/null || echo; cat '$remote.key' 2>/dev/null; true" 2>/dev/null) || info=
+      size=$(printf '%s\n' "$info" | sed -n 1p)
+      rkey=$(printf '%s\n' "$info" | sed -n 2p | tr -cd '0-9')
+      if [ -n "$rkey" ]; then
+        printf '%s\n' "$rkey" > "$KEYFILE"
+        echo "$(date +%H:%M:%S) The remote machine found the key: k = $rkey"
+        echo "Saved to $KEYFILE - sign with: ./run.sh sign \"message\"${*:+ $*}"
+        exit 0
+      fi
+      if [ -n "$size" ] && [ "$size" -ge $HDR_SIZE ] 2>/dev/null; then
         whole=$(( HDR_SIZE + (size - HDR_SIZE) / REC_SIZE * REC_SIZE ))   # never take a half-written record
         if [ "$whole" -gt "$have" ]; then
           $SSH_CMD "tail -c +$((have + 1)) '$remote' | head -c $((whole - have))" >> "$dest" \

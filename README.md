@@ -125,6 +125,23 @@ The table on disk, and what to know about it:
 - **Trade-off:** solve work ≈ (n/2) / (entries × 2^dp) + walks × 2^dp, so a bigger table gives
   a faster solve. The solver prints this estimate as the table grows ("a solve now: ...").
 
+**Sharing tables through GitHub:** they are kept as release assets in the private repo
+`RegulusArms/curves-tables`, in parts of up to 1.9 GB (GitHub allows 2 GB per asset), each with
+a SHA-256 checksum.
+
+```bash
+./run.sh ecdlp-96 table upload      # snapshot tables/ecdlp-96.bin (stop any build using it first)
+./run.sh ecdlp-96 table remote      # the uploads for this curve
+./run.sh ecdlp-96 table download    # newest upload -> tables/ecdlp-96.bin (resumes if interrupted)
+./run.sh ecdlp-96 table download ecdlp-96-20261208-191515   # a particular one
+```
+
+- **Token:** a pod needs a GitHub token to download from the private repo:
+  `export GH_TOKEN=<token with the repo scope>`. Where `gh` is logged in, its token is used.
+- **Uploading from a pod:** usually faster than from home, because the pod's connection is faster.
+- **Upload size:** releases suit tables up to tens of GB. For hundreds of GB, a RunPod network
+  volume (no download at all) or object storage is a better home.
+
 Rough sizes for ECDLP-96 on 16 × RTX 5090 (estimates, not yet measured):
 
 | Entries | Disk | RAM | Precompute | Solve (compute) |

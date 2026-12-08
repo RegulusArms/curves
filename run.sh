@@ -11,6 +11,7 @@
 #   ./run.sh <curve> table build [N]         build or extend the saved precompute table (Ctrl-C stops; resumable)
 #   ./run.sh <curve> table solve [pubkey|random]   solve a key with the saved table (default: today's key)
 #   ./run.sh <curve> table info              size of the saved table and the solve it gives
+#   ./run.sh <curve> table upload|download|remote   share saved tables via GitHub releases (tables.py)
 #   ./run.sh -i                              interactive menu for all of the above
 #   ./run.sh list                            the curves, their sizes and today's keys
 #   ./run.sh setup                           detect GPUs, install the toolchain if needed, build, self-test
@@ -36,7 +37,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,30p' "$0"; exit 1; }
+usage() { sed -n '2,31p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -286,7 +287,19 @@ PY
       "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$DPFILE" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
       if [ -f "$KEYFILE" ] && [ -n "${RHO_HANDLE:-}" ]; then echo; proof "$RHO_HANDLE"; fi
       ;;
-    *) die "use: ./run.sh $c table build [max entries] | info | solve [pubkey|random]" ;;
+    upload)
+      [ -f "$tp" ] || die "no table at $tp"
+      if pgrep -f -- "--table $tp" > /dev/null; then die "$tp is in use by a running solver; stop it first (Ctrl-C keeps the table)"; fi
+      python3 tables.py upload "$c" "$tp"
+      ;;
+    download)   # [tag]: default the newest upload for this curve
+      mkdir -p "$(dirname "$tp")"
+      python3 tables.py download "$c" "$tp" "$@"
+      ;;
+    remote)
+      python3 tables.py list "$c"
+      ;;
+    *) die "use: ./run.sh $c table build [max entries] | info | solve [pubkey|random] | upload | download [tag] | remote" ;;
   esac
 }
 
@@ -358,6 +371,7 @@ interactive() {
     echo "  4) build or extend the saved table (Ctrl-C stops; it resumes later)"
     echo "  5) solve a key with the saved table"
     echo "  6) table info"
+    echo "  u) upload the saved table to GitHub   d) download a table from GitHub"
     echo "  7) set the handle and whether to submit"
     echo "  8) benchmark / re-tune this machine"
     echo "  9) list the curves and today's keys"
@@ -383,7 +397,9 @@ interactive() {
       4) read -r -p "  stop at how many entries (Enter: as many as fit)? " key || continue
          run "$curve" table build $key ;;
       5) ask_key || continue; if [ -n "$key" ]; then run "$curve" table solve $key; else run "$curve" table solve; fi ;;
-      6) run "$curve" table info ;;
+      6) run "$curve" table info; run "$curve" table remote ;;
+      u|U) run "$curve" table upload ;;
+      d|D) run "$curve" table download ;;
       7) read -r -p "  handle (1-15 letters, digits or _; empty: none) [$handle]: " key || continue
          [ -n "$key" ] && handle=$key
          read -r -p "  submit solutions to ecdlp.live automatically? (y/n) [$([ "$submit" = 1 ] && echo y || echo n)]: " key || continue

@@ -1,0 +1,985 @@
+// Parallel Pollard rho with the negation map, for ECDLP over prime fields up to
+// 124 bits, e.g. the Certicom ECCp-109 challenge.
+//
+// Walk state: canonical point X = a*G + s*b0*Q (s = +-1), where b0 is fixed per
+// walk and only the host knows it, so the GPU tracks just a and the sign s.
+//   step:    Y = ~(X + R[j]),  R[j] = c_j*G,  j = (h(X) + t) mod r
+//   ~P:      P or -P, whichever has an even Montgomery y (the negation map)
+//   2-cycle look-ahead: if h(Y) == j the step is rejected and retried with t+1
+//   fruitless-cycle escape: every ALPHA iterations x is saved; if the walk
+//   comes back to it within BETA iterations it is in a loop and steps by E instead.
+// Distinguished points (dp zero bits in x) go to the host; two walks reaching the
+// same x give a*G + b*Q = +-(a'*G + b'*Q), which solves for k = log_G(Q).
+//
+// Build:  make     Run: ./rho [--params file] [--dp 30] [--dpfile dps.bin] [--bench SECONDS]
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <random>
+#include <chrono>
+#include <algorithm>
+#include <unordered_map>
+#include <fstream>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <sstream>
+#include <cstddef>
+#include <unistd.h>
+#include <cuda_runtime.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
+
+static const int RBITS = 10;
+static const int R_COUNT = 1 << RBITS;   // step table size (large r makes fruitless cycles rare)
+static const u32 ALPHA = 2048;           // cycle-check period (iterations, power of 2)
+static const u32 BETA = 48;              // cycle-check window (longest loop detected)
+static const u32 TMAX = 3;               // look-ahead retries before forcing a step
+
+// Flags live in bits 28..31 of the top limb (bits 124..127), so values must be < 2^124.
+static const u32 X_T_SHIFT = 29;         // X.w bits 29-30: look-ahead counter t
+static const u32 X_ESC = 1u << 31;       // X.w bit 31: escape on the next step
+static const u32 FLAG_MASK = 0x0fffffffu;
+
+// ============================================================================
+// Device field arithmetic: 4x32-bit limbs, Montgomery form with R = 2^128
+// ============================================================================
+
+struct fe { u32 v[4]; };
+
+__constant__ u32 cP[4];
+__constant__ u32 cPinv;     // -p^-1 mod 2^32
+__constant__ u32 cOne[4];   // R mod p
+__constant__ u32 cExp[4];   // p - 2
+__constant__ int cExpBits;
+__constant__ u32 cN[4];
+__constant__ u32 cDPmask;
+__constant__ uint4 cEx, cEy, cEc;   // escape point E = e*G (Montgomery) and e
+
+__device__ __forceinline__ fe ld(const uint4 &q) { fe r; r.v[0] = q.x; r.v[1] = q.y; r.v[2] = q.z; r.v[3] = q.w; return r; }
+__device__ __forceinline__ uint4 st(const fe &a) { return make_uint4(a.v[0], a.v[1], a.v[2], a.v[3]); }
+
+__device__ __forceinline__ bool geq_c(const u32 *a, const u32 *m) {
+#pragma unroll
+    for (int i = 3; i >= 0; i--) if (a[i] != m[i]) return a[i] > m[i];
+    return true;
+}
+__device__ __forceinline__ void sub_c(u32 *a, const u32 *m) {
+    u64 br = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) { u64 d = (u64)a[i] - m[i] - br; a[i] = (u32)d; br = (d >> 63) & 1; }
+}
+
+__device__ __forceinline__ fe fsub(const fe &a, const fe &b) {
+    fe r; u64 br = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) { u64 d = (u64)a.v[i] - b.v[i] - br; r.v[i] = (u32)d; br = (d >> 63) & 1; }
+    if (br) {
+        u64 c = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) { c = (u64)r.v[i] + cP[i] + (c >> 32); r.v[i] = (u32)c; }
+    }
+    return r;
+}
+
+// One CIOS round in PTX carry chains: t = (t + a*b + m*p) / 2^32, m = t0*pinv.
+// With p < 2^124 the running value stays below 2^157, so 5 limbs suffice.
+#define CIOS_ROUND(BI)                                                          \
+    asm("{\n\t.reg .u32 m;\n\t"                                                 \
+        "mad.lo.cc.u32  %0, %5, %9, %0;\n\t"                                    \
+        "madc.lo.cc.u32 %1, %6, %9, %1;\n\t"                                    \
+        "madc.lo.cc.u32 %2, %7, %9, %2;\n\t"                                    \
+        "madc.lo.cc.u32 %3, %8, %9, %3;\n\t"                                    \
+        "addc.u32       %4, %4, 0;\n\t"                                         \
+        "mad.hi.cc.u32  %1, %5, %9, %1;\n\t"                                    \
+        "madc.hi.cc.u32 %2, %6, %9, %2;\n\t"                                    \
+        "madc.hi.cc.u32 %3, %7, %9, %3;\n\t"                                    \
+        "madc.hi.u32    %4, %8, %9, %4;\n\t"                                    \
+        "mul.lo.u32     m, %0, %14;\n\t"                                        \
+        "mad.lo.cc.u32  %0, m, %10, %0;\n\t"                                    \
+        "madc.lo.cc.u32 %1, m, %11, %1;\n\t"                                    \
+        "madc.lo.cc.u32 %2, m, %12, %2;\n\t"                                    \
+        "madc.lo.cc.u32 %3, m, %13, %3;\n\t"                                    \
+        "addc.u32       %4, %4, 0;\n\t"                                         \
+        "mad.hi.cc.u32  %1, m, %10, %1;\n\t"                                    \
+        "madc.hi.cc.u32 %2, m, %11, %2;\n\t"                                    \
+        "madc.hi.cc.u32 %3, m, %12, %3;\n\t"                                    \
+        "madc.hi.u32    %4, m, %13, %4;\n\t}"                                   \
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3), "+r"(t4)                      \
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(BI),          \
+          "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(pinv));                       \
+    t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = 0;
+
+__device__ __forceinline__ fe fmul(const fe &a, const fe &b) {
+    const u32 p0 = cP[0], p1 = cP[1], p2 = cP[2], p3 = cP[3], pinv = cPinv;
+    u32 t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    CIOS_ROUND(b.v[0]) CIOS_ROUND(b.v[1]) CIOS_ROUND(b.v[2]) CIOS_ROUND(b.v[3])
+    fe r; r.v[0] = t0; r.v[1] = t1; r.v[2] = t2; r.v[3] = t3;
+    if (geq_c(r.v, cP)) sub_c(r.v, cP);
+    return r;
+}
+
+// Portable CIOS Montgomery multiplication (reference; p < 2^127)
+__device__ __forceinline__ fe fmul_c(const fe &a, const fe &b) {
+    u32 t[6] = {0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u64 c = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) { c = (u64)a.v[j] * b.v[i] + t[j] + (c >> 32); t[j] = (u32)c; }
+        c = (u64)t[4] + (c >> 32); t[4] = (u32)c; t[5] = (u32)(c >> 32);
+        u32 m = t[0] * cPinv;
+        c = (u64)m * cP[0] + t[0];
+#pragma unroll
+        for (int j = 1; j < 4; j++) { c = (u64)m * cP[j] + t[j] + (c >> 32); t[j - 1] = (u32)c; }
+        c = (u64)t[4] + (c >> 32); t[3] = (u32)c;
+        t[4] = t[5] + (u32)(c >> 32);
+    }
+    fe r; r.v[0] = t[0]; r.v[1] = t[1]; r.v[2] = t[2]; r.v[3] = t[3];
+    if (geq_c(r.v, cP)) sub_c(r.v, cP);
+    return r;
+}
+
+// Montgomery squaring: 10 limb products for the square instead of 16, then SOS reduction
+__device__ __forceinline__ fe fsqr(const fe &x) {
+    const u32 *a = x.v;
+    u32 t[8];
+    u64 c;
+    c = (u64)a[0] * a[1];                 t[1] = (u32)c;
+    c = (u64)a[0] * a[2] + (c >> 32);     t[2] = (u32)c;
+    c = (u64)a[0] * a[3] + (c >> 32);     t[3] = (u32)c; t[4] = (u32)(c >> 32);
+    c = (u64)a[1] * a[2] + t[3];          t[3] = (u32)c;
+    c = (u64)a[1] * a[3] + t[4] + (c >> 32); t[4] = (u32)c; t[5] = (u32)(c >> 32);
+    c = (u64)a[2] * a[3] + t[5];          t[5] = (u32)c; t[6] = (u32)(c >> 32);
+    t[7] = t[6] >> 31;
+    t[6] = (t[6] << 1) | (t[5] >> 31);
+    t[5] = (t[5] << 1) | (t[4] >> 31);
+    t[4] = (t[4] << 1) | (t[3] >> 31);
+    t[3] = (t[3] << 1) | (t[2] >> 31);
+    t[2] = (t[2] << 1) | (t[1] >> 31);
+    t[1] = t[1] << 1;
+    t[0] = 0;
+    u64 carry = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u64 sq = (u64)a[i] * a[i];
+        c = (u64)t[2 * i] + (u32)sq + carry;               t[2 * i] = (u32)c;
+        c = (u64)t[2 * i + 1] + (sq >> 32) + (c >> 32);    t[2 * i + 1] = (u32)c;
+        carry = c >> 32;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u32 m = t[i] * cPinv;
+        c = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) { c = (u64)m * cP[j] + t[i + j] + (c >> 32); t[i + j] = (u32)c; }
+#pragma unroll
+        for (int k = i + 4; k < 8; k++) { c = (u64)t[k] + (c >> 32); t[k] = (u32)c; }
+    }
+    fe r; r.v[0] = t[4]; r.v[1] = t[5]; r.v[2] = t[6]; r.v[3] = t[7];
+    if (geq_c(r.v, cP)) sub_c(r.v, cP);
+    return r;
+}
+
+__device__ __forceinline__ fe fone() { fe r; for (int i = 0; i < 4; i++) r.v[i] = cOne[i]; return r; }
+
+// a^(p-2), fixed 4-bit window
+__device__ fe finv(const fe &a) {
+    fe tbl[16];
+    tbl[0] = fone(); tbl[1] = a;
+#pragma unroll
+    for (int i = 2; i < 16; i++) tbl[i] = fmul(tbl[i - 1], a);
+    int top = (cExpBits - 1) & ~3;
+    fe r = tbl[(cExp[top >> 5] >> (top & 31)) & 15];
+    for (int i = top - 4; i >= 0; i -= 4) {
+        r = fsqr(r); r = fsqr(r); r = fsqr(r); r = fsqr(r);
+        u32 w = (cExp[i >> 5] >> (i & 31)) & 15;
+        if (w) r = fmul(r, tbl[w]);
+    }
+    return r;
+}
+
+__device__ __forceinline__ fe from_mont(const fe &a) { fe one = {{1, 0, 0, 0}}; return fmul(a, one); }
+__device__ __forceinline__ fe fneg(const fe &a) { fe z = {{0, 0, 0, 0}}; return fsub(z, a); }
+__device__ __forceinline__ bool fis0(const fe &a) { return (a.v[0] | a.v[1] | a.v[2] | a.v[3]) == 0; }
+
+// scalars mod n
+__device__ __forceinline__ fe nadd(const fe &a, const fe &b) {
+    fe r; u64 c = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) { c = (u64)a.v[i] + b.v[i] + (c >> 32); r.v[i] = (u32)c; }
+    if (geq_c(r.v, cN)) sub_c(r.v, cN);
+    return r;
+}
+__device__ __forceinline__ fe nneg(const fe &a) {
+    if (fis0(a)) return a;
+    fe r; for (int i = 0; i < 4; i++) r.v[i] = cN[i];
+    sub_c(r.v, a.v);
+    return r;
+}
+
+// ----------------------------------------------------------------------------
+// Walk start points are derived from (session seed, walk, restart count), so the
+// host can recompute them; coefficients are never tracked on the GPU.
+// ----------------------------------------------------------------------------
+__host__ __device__ __forceinline__ u64 splitmix(u64 &s) {
+    s += 0x9E3779B97F4A7C15ull;
+    u64 z = s;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// scalar in [1, n) from two 64-bit words (mask to bitlen(n), one conditional subtract)
+__host__ __device__ __forceinline__ void seed_scalars(u64 seed, u32 w, u32 rc, const u32 *n, int nbits,
+                                                      u32 a[4], u32 b[4]) {
+    u64 s = seed + (u64)w * 0xD1B54A32D192ED03ull + (u64)rc * 0xABC98388FB8FAC03ull;
+    u32 *outs[2] = {a, b};
+    for (int t = 0; t < 2; t++) {
+        u64 hi = splitmix(s), lo = splitmix(s);
+        u32 *o = outs[t];
+        o[0] = (u32)lo; o[1] = (u32)(lo >> 32); o[2] = (u32)hi; o[3] = (u32)(hi >> 32);
+        for (int i = 0; i < 4; i++) {
+            int lo_bit = 32 * i;
+            if (nbits <= lo_bit) o[i] = 0;
+            else if (nbits < lo_bit + 32) o[i] &= (1u << (nbits - lo_bit)) - 1;
+        }
+        bool ge = true;
+        for (int i = 3; i >= 0; i--) if (o[i] != n[i]) { ge = o[i] > n[i]; break; }
+        if (ge) { u64 br = 0; for (int i = 0; i < 4; i++) { u64 d = (u64)o[i] - n[i] - br; o[i] = (u32)d; br = (d >> 63) & 1; } }
+        if ((o[0] | o[1] | o[2] | o[3]) == 0) o[0] = 1;
+    }
+}
+
+__constant__ int cNbits;
+__constant__ u64 cSeed;
+
+// X = ~(a*G + b*Q) via tables of 2^i*G, 2^i*Q (Montgomery affine)
+__device__ __noinline__ void start_point(u32 w, u32 rc, const uint4 *TG, const uint4 *TQ, uint4 &ox, uint4 &oy) {
+    u32 s[2][4];
+    seed_scalars(cSeed, w, rc, cN, cNbits, s[0], s[1]);
+    bool inf = true; fe ax = fone(), ay = fone();
+    for (int t = 0; t < 2; t++) {
+        const uint4 *T = t ? TQ : TG;
+        for (int i = 0; i < cNbits; i++) {
+            if (!((s[t][i >> 5] >> (i & 31)) & 1)) continue;
+            fe tx = ld(T[2 * i]), ty = ld(T[2 * i + 1]);
+            if (inf) { ax = tx; ay = ty; inf = false; continue; }
+            fe lam = fmul(fsub(ty, ay), finv(fsub(tx, ax)));
+            fe x3 = fsub(fsub(fsqr(lam), ax), tx);
+            ay = fsub(fmul(lam, fsub(ax, x3)), ay);
+            ax = x3;
+        }
+    }
+    if (ay.v[0] & 1) ay = fneg(ay);
+    ox = st(ax); oy = st(ay);
+}
+
+struct DPRec { uint4 x; u64 start_gi, dp_gi; u32 walk, rc, pad[2]; };   // x in Montgomery form
+
+struct RTab { uint4 x[R_COUNT], y[R_COUNT], c[R_COUNT]; };
+
+__global__ void init_kernel(uint4 *X, uint4 *Y, const uint4 *TG, const uint4 *TQ, u32 nwalks) {
+    u32 w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= nwalks) return;
+    uint4 x, y;
+    start_point(w, 0, TG, TQ, x, y);
+    X[w] = x; Y[w] = y;
+}
+
+// ----------------------------------------------------------------------------
+// Main walk: each thread advances K walks per iteration with one inversion.
+// Walk k of thread t lives at index k*nthreads + t (coalesced).
+// After a distinguished point a walk restarts from start_point(w, rc+1).
+// ----------------------------------------------------------------------------
+template <int K>
+__global__ void __launch_bounds__(256, 3)
+walk_kernel(uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const uint4 *TQ,
+            const RTab *tab, int iters, u64 iter_base, DPRec *out, u32 *cnt, u32 cap) {
+    __shared__ uint4 sRx[R_COUNT], sRy[R_COUNT];   // 32 KB
+    for (int i = threadIdx.x; i < R_COUNT; i += blockDim.x) { sRx[i] = tab->x[i]; sRy[i] = tab->y[i]; }
+    __syncthreads();
+
+    const u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 nth = gridDim.x * blockDim.x;
+    fe pre[K];
+
+    // dx for the step a walk will take next (state packed as in X: flags in the top bits)
+    auto next_dx = [&](uint4 q) -> fe {
+        fe rx;
+        if (q.w & X_ESC) rx = ld(cEx);
+        else { u32 j = (q.x + ((q.w >> X_T_SHIFT) & 3)) & (R_COUNT - 1); rx = ld(sRx[j]); }
+        q.w &= FLAG_MASK;
+        return fsub(rx, ld(q));
+    };
+
+    // Simultaneous inversion is fused across iterations: while stepping the walks
+    // of iteration i, the prefix products for iteration i+1 are built, so each walk
+    // is read once per iteration. The walk order reverses every iteration.
+    fe acc = fone();
+    for (int k = 0; k < K; k++) { pre[k] = acc; acc = fmul(acc, next_dx(X[k * nth + tid])); }
+
+    for (int it = 0; it < iters; it++) {
+        const u64 gi = iter_base + it;
+        const u32 phase = (u32)gi & (ALPHA - 1);
+        const bool save = phase == 0, check = phase != 0 && phase <= BETA;
+        const bool fwd = it & 1;
+
+        fe inv = finv(acc);
+        acc = fone();
+        for (int kk = 0; kk < K; kk++) {
+            const int k = fwd ? kk : K - 1 - kk;
+            const u32 w = k * nth + tid;
+            uint4 q = X[w];
+            const u32 flags = q.w & ~FLAG_MASK;
+            const bool esc = flags & X_ESC;
+            const u32 t = (flags >> X_T_SHIFT) & 3;
+            q.w &= FLAG_MASK;
+            const fe x = ld(q), y = ld(Y[w]);
+            u32 j = 0;
+            fe rx, ry;
+            if (esc) { rx = ld(cEx); ry = ld(cEy); }
+            else { j = (x.v[0] + t) & (R_COUNT - 1); rx = ld(sRx[j]); ry = ld(sRy[j]); }
+            const fe dx = fsub(rx, x);
+            const fe dinv = fmul(inv, pre[k]);
+            inv = fmul(inv, dx);
+            const fe lam = fmul(fsub(ry, y), dinv);
+            const fe x3 = fsub(fsub(fsqr(lam), x), rx);
+
+            uint4 nx;
+            if (!esc && t < TMAX && (x3.v[0] & (R_COUNT - 1)) == j) {
+                q.w |= (t + 1) << X_T_SHIFT;          // would 2-cycle: retry with next entry
+                nx = q;
+                X[w] = nx;
+            } else {
+                fe y3 = fsub(fmul(lam, fsub(x, x3)), y);
+                if (y3.v[0] & 1) y3 = fneg(y3);
+                if ((x3.v[1] & cDPmask) == 0) {
+                    u32 idx = atomicAdd(cnt, 1u);
+                    u32 rc = RC[w];
+                    if (idx < cap) {
+                        DPRec r;
+                        r.x = st(x3); r.start_gi = SG[w]; r.dp_gi = gi; r.walk = w; r.rc = rc;
+                        r.pad[0] = r.pad[1] = 0;
+                        out[idx] = r;
+                    }
+                    uint4 ny;
+                    start_point(w, rc + 1, TG, TQ, nx, ny);
+                    X[w] = nx; Y[w] = ny; RC[w] = rc + 1; SG[w] = gi + 1; CX[w] = 0;
+                } else {
+                    nx = st(x3);
+                    const u64 xlo = ((u64)x3.v[1] << 32) | x3.v[0];
+                    if (save) CX[w] = xlo;
+                    else if (check && CX[w] == xlo) nx.w |= X_ESC;   // back where we were: fruitless cycle
+                    X[w] = nx;
+                    Y[w] = st(y3);
+                }
+            }
+            pre[k] = acc;
+            acc = fmul(acc, next_dx(nx));
+        }
+    }
+}
+
+// Test hook: c = a*b, d = a^2, e = a * a^-1 in Montgomery domain, checked against host math
+__global__ void field_test_kernel(const uint4 *a, const uint4 *b, uint4 *c, uint4 *d, uint4 *e, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        c[i] = st(fmul(ld(a[i]), ld(b[i])));
+        d[i] = st(fsqr(ld(a[i])));
+        e[i] = st(fmul(finv(ld(a[i])), ld(a[i])));
+    }
+}
+
+// ============================================================================
+// Host arithmetic (u128, moduli < 2^127)
+// ============================================================================
+
+static u128 addm(u128 a, u128 b, u128 m) { u128 r = a + b; return r >= m ? r - m : r; }
+static u128 subm(u128 a, u128 b, u128 m) { return a >= b ? a - b : a + (m - b); }
+static u128 mulm(u128 a, u128 b, u128 m) {
+    u128 r = 0; a %= m;
+    while (b) { if (b & 1) r = addm(r, a, m); a = addm(a, a, m); b >>= 1; }
+    return r;
+}
+static u128 invm(u128 a, u128 m) {
+    i128 t = 0, nt = 1, r = (i128)m, nr = (i128)(a % m);
+    while (nr) { i128 q = r / nr, tmp; tmp = t - q * nt; t = nt; nt = tmp; tmp = r - q * nr; r = nr; nr = tmp; }
+    if (r != 1) return 0;
+    if (t < 0) t += (i128)m;
+    return (u128)t;
+}
+static int bitlen(u128 x) { int n = 0; while (x) { n++; x >>= 1; } return n; }
+
+static u128 parse_u128(const std::string &s) {
+    u128 r = 0;
+    for (char c : s) { if (c < '0' || c > '9') { fprintf(stderr, "bad number: %s\n", s.c_str()); exit(1); } r = r * 10 + (c - '0'); }
+    return r;
+}
+static std::string str(u128 x) {
+    if (!x) return "0";
+    std::string s; while (x) { s += char('0' + (int)(x % 10)); x /= 10; }
+    return std::string(s.rbegin(), s.rend());
+}
+static uint4 to4(u128 x) { uint4 r; r.x = (u32)x; r.y = (u32)(x >> 32); r.z = (u32)(x >> 64); r.w = (u32)(x >> 96); return r; }
+static u128 from4(const uint4 &q) { return (u128)q.x | ((u128)q.y << 32) | ((u128)q.z << 64) | ((u128)q.w << 96); }
+
+struct Curve { u128 p, a, b, n, gx, gy, qx, qy, k_known; bool has_k; };
+struct Pt { u128 x, y; bool inf; };
+
+static Pt padd(const Curve &C, const Pt &P, const Pt &Q) {
+    if (P.inf) return Q;
+    if (Q.inf) return P;
+    u128 p = C.p, lam;
+    if (P.x == Q.x) {
+        if (addm(P.y, Q.y, p) == 0) return Pt{0, 0, true};
+        u128 num = addm(mulm(3, mulm(P.x, P.x, p), p), C.a, p);
+        lam = mulm(num, invm(addm(P.y, P.y, p), p), p);
+    } else {
+        lam = mulm(subm(Q.y, P.y, p), invm(subm(Q.x, P.x, p), p), p);
+    }
+    u128 x3 = subm(subm(mulm(lam, lam, p), P.x, p), Q.x, p);
+    u128 y3 = subm(mulm(lam, subm(P.x, x3, p), p), P.y, p);
+    return Pt{x3, y3, false};
+}
+static Pt pmul(const Curve &C, u128 k, Pt P) {
+    Pt R{0, 0, true};
+    while (k) { if (k & 1) R = padd(C, R, P); P = padd(C, P, P); k >>= 1; }
+    return R;
+}
+static bool on_curve(const Curve &C, const Pt &P) {
+    u128 p = C.p;
+    u128 rhs = addm(addm(mulm(mulm(P.x, P.x, p), P.x, p), mulm(C.a, P.x, p), p), C.b, p);
+    return mulm(P.y, P.y, p) == rhs;
+}
+
+// Certicom ECCp-109 challenge (solved Nov 2002 by Chris Monico's distributed team).
+// n computed with PARI/GP ellcard; the curve order is prime.
+static Curve eccp109() {
+    Curve C;
+    C.p  = parse_u128("564538252084441556247016902735257");
+    C.a  = parse_u128("321094768129147601892514872825668");
+    C.b  = parse_u128("430782315140218274262276694323197");
+    C.n  = parse_u128("564538252084441531840258143378149");
+    C.gx = parse_u128("97339010987059066523156133908935");
+    C.gy = parse_u128("149670372846169285760682371978898");
+    C.qx = parse_u128("44646769697405861057630861884284");
+    C.qy = parse_u128("522968098895785888047540374779097");
+    C.has_k = false; C.k_known = 0;
+    return C;
+}
+
+static Curve load_params(const char *path) {
+    std::ifstream f(path);
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(1); }
+    Curve C{}; std::string key, val; int got = 0;
+    while (f >> key >> val) {
+        if (key == "p") C.p = parse_u128(val), got |= 1;
+        else if (key == "a") C.a = parse_u128(val), got |= 2;
+        else if (key == "b") C.b = parse_u128(val), got |= 4;
+        else if (key == "n") C.n = parse_u128(val), got |= 8;
+        else if (key == "gx") C.gx = parse_u128(val), got |= 16;
+        else if (key == "gy") C.gy = parse_u128(val), got |= 32;
+        else if (key == "qx") C.qx = parse_u128(val), got |= 64;
+        else if (key == "qy") C.qy = parse_u128(val), got |= 128;
+        else if (key == "k") C.k_known = parse_u128(val), C.has_k = true;
+    }
+    if (got != 255) { fprintf(stderr, "params file needs p a b n gx gy qx qy\n"); exit(1); }
+    return C;
+}
+
+// ============================================================================
+// Host Montgomery arithmetic (2x64 limbs, R = 2^128) for exact walk replay
+// ============================================================================
+
+struct HF { u128 p; u64 p0, p1, pinv; u128 one; };
+
+static u128 hmul(const HF &F, u128 a, u128 b) {
+    u64 a0 = (u64)a, a1 = (u64)(a >> 64);
+    u64 t0 = 0, t1 = 0, t2 = 0;
+    for (int i = 0; i < 2; i++) {
+        u64 bi = i ? (u64)(b >> 64) : (u64)b;
+        u128 c = (u128)a0 * bi + t0; t0 = (u64)c;
+        c = (u128)a1 * bi + t1 + (u64)(c >> 64); t1 = (u64)c;
+        c = (u128)t2 + (u64)(c >> 64); t2 = (u64)c; u64 t3 = (u64)(c >> 64);
+        u64 m = t0 * F.pinv;
+        c = (u128)m * F.p0 + t0;
+        c = (u128)m * F.p1 + t1 + (u64)(c >> 64); t0 = (u64)c;
+        c = (u128)t2 + (u64)(c >> 64); t1 = (u64)c; t2 = t3 + (u64)(c >> 64);
+    }
+    u128 r = ((u128)t1 << 64) | t0;
+    return r >= F.p ? r - F.p : r;
+}
+static u128 hsub(const HF &F, u128 a, u128 b) { return a >= b ? a - b : a + (F.p - b); }
+static u128 hinv(const HF &F, u128 a) {
+    u128 e = F.p - 2, r = F.one;
+    for (int i = bitlen(e) - 1; i >= 0; i--) { r = hmul(F, r, r); if ((e >> i) & 1) r = hmul(F, r, a); }
+    return r;
+}
+
+// ============================================================================
+// Distinguished points: compact in-memory index + full records on disk
+// ============================================================================
+
+struct FileRec { uint4 x; u64 session, start_gi, dp_gi; u32 walk, rc; };   // 48 bytes, x Montgomery
+struct DPHeader { char magic[8]; u128 curve[8]; u64 table_seed; u32 dp, pad; };
+
+struct DPIndex {   // open addressing: key = low 64 bits of x (never 0), value = record number
+    std::vector<u64> keys, vals;
+    size_t used = 0;
+    DPIndex() { keys.assign(1 << 20, 0); vals.assign(1 << 20, 0); }
+    static u64 key(const uint4 &x) { u64 k = ((u64)x.y << 32) | x.x; return k ? k : 1; }
+    // returns record number of an existing entry with the same key, or -1 after inserting
+    long long insert(u64 k, u64 v) {
+        if ((used + 1) * 10 > keys.size() * 7) grow();
+        size_t mask = keys.size() - 1, i = (k * 0x9E3779B97F4A7C15ull) & mask;
+        while (keys[i]) { if (keys[i] == k) return (long long)vals[i]; i = (i + 1) & mask; }
+        keys[i] = k; vals[i] = v; used++;
+        return -1;
+    }
+    void grow() {
+        std::vector<u64> ok, ov; ok.swap(keys); ov.swap(vals);
+        keys.assign(ok.size() * 2, 0); vals.assign(ok.size() * 2, 0); used = 0;
+        for (size_t i = 0; i < ok.size(); i++) if (ok[i]) insert(ok[i], ov[i]);
+    }
+};
+
+struct Ctx {
+    Curve C; HF F; int nbits; u32 dpmask;
+    const RTab *tab; uint4 Ex, Ey, Ec;
+};
+
+struct Replayed { bool ok; u128 a, b, x, y; };   // x, y in normal form
+
+// Re-run one walk segment exactly as the GPU did, now tracking a and b.
+static Replayed replay(const Ctx &X, const FileRec &r) {
+    const Curve &C = X.C; const HF &F = X.F;
+    Replayed out{false, 0, 0, 0, 0};
+    u32 sa[4], sb[4]; uint4 n4 = to4(C.n); u32 n[4] = {n4.x, n4.y, n4.z, n4.w};
+    seed_scalars(r.session, r.walk, r.rc, n, X.nbits, sa, sb);
+    u128 a = (u128)sa[0] | ((u128)sa[1] << 32) | ((u128)sa[2] << 64) | ((u128)sa[3] << 96);
+    u128 b = (u128)sb[0] | ((u128)sb[1] << 32) | ((u128)sb[2] << 64) | ((u128)sb[3] << 96);
+    Pt P = padd(C, pmul(C, a, Pt{C.gx, C.gy, false}), pmul(C, b, Pt{C.qx, C.qy, false}));
+    if (P.inf) return out;
+    u128 R2 = 1; for (int i = 0; i < 256; i++) R2 = addm(R2, R2, C.p);
+    u128 x = hmul(F, P.x, R2), y = hmul(F, P.y, R2);
+    if (y & 1) { y = F.p - y; a = subm(0, a, C.n); b = subm(0, b, C.n); }
+    u32 t = 0; bool esc = false; u64 cx = 0;
+    const u128 Ex = from4(X.Ex), Ey = from4(X.Ey), Ec = from4(X.Ec);
+    for (u64 gi = r.start_gi; gi <= r.dp_gi; gi++) {
+        const u32 phase = (u32)gi & (ALPHA - 1);
+        const bool save = phase == 0, check = phase != 0 && phase <= BETA;
+        u32 j = 0; u128 rx, ry, c;
+        if (esc) { rx = Ex; ry = Ey; c = Ec; }
+        else { j = ((u32)x + t) & (R_COUNT - 1); rx = from4(X.tab->x[j]); ry = from4(X.tab->y[j]); c = from4(X.tab->c[j]); }
+        u128 lam = hmul(F, hsub(F, ry, y), hinv(F, hsub(F, rx, x)));
+        u128 x3 = hsub(F, hsub(F, hmul(F, lam, lam), x), rx);
+        if (!esc && t < TMAX && ((u32)x3 & (R_COUNT - 1)) == j) { t++; continue; }
+        u128 y3 = hsub(F, hmul(F, lam, hsub(F, x, x3)), y);
+        a = addm(a, c, C.n);
+        if (y3 & 1) { y3 = F.p - y3; a = subm(0, a, C.n); b = subm(0, b, C.n); }
+        t = 0; esc = false;
+        if (((u32)(x3 >> 32) & X.dpmask) == 0) {
+            if (gi != r.dp_gi || x3 != from4(r.x)) return out;   // diverged from the GPU
+            out.ok = true; out.a = a; out.b = b;
+            out.x = hmul(F, x3, 1); out.y = hmul(F, y3, 1);
+            return out;
+        }
+        const u64 xlo = (u64)x3;
+        if (save) cx = xlo;
+        else if (check && cx == xlo) esc = true;
+        x = x3; y = y3;
+    }
+    return out;
+}
+
+static bool try_solve(const Curve &C, const Replayed &e1, const Replayed &e2, u128 &k) {
+    // a1 G + b1 Q = s (a2 G + b2 Q), s = +1 if y1 == y2 else -1
+    u128 n = C.n, num, den;
+    if (e1.y == e2.y) { num = subm(e2.a, e1.a, n); den = subm(e1.b, e2.b, n); }
+    else { num = subm(0, addm(e1.a, e2.a, n), n); den = addm(e1.b, e2.b, n); }
+    if (den == 0) return false;
+    k = mulm(num, invm(den, n), n);
+    Pt Q = pmul(C, k, Pt{C.gx, C.gy, false});
+    return !Q.inf && Q.x == C.qx && Q.y == C.qy;
+}
+
+template <int K>
+static void launch_walk(int blocks, int threads, uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG,
+                        const uint4 *TQ, const RTab *tab, int iters, u64 base, DPRec *out, u32 *cnt, u32 cap) {
+    walk_kernel<K><<<blocks, threads>>>(X, Y, CX, RC, SG, TG, TQ, tab, iters, base, out, cnt, cap);
+}
+
+int main(int argc, char **argv) {
+    const char *params = nullptr, *dpfile = "dps.bin";
+    std::string gpus;
+    int dp = 0, blocks = 0, threads = 256, verify_dps = 0, selftest = 0, K = 64;
+    u64 table_seed = 0x109109109ull, session = 0;
+    double target_ms = 400, bench = 0;
+    for (int i = 1; i < argc; i++) {
+        std::string s = argv[i];
+        auto next = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", s.c_str()); exit(1); } return argv[++i]; };
+        if (s == "--params") params = next();
+        else if (s == "--dp") dp = atoi(next());
+        else if (s == "--dpfile") dpfile = next();
+        else if (s == "--blocks") blocks = atoi(next());
+        else if (s == "--gpus") gpus = next();
+        else if (s == "--k") K = atoi(next());
+        else if (s == "--table-seed") table_seed = strtoull(next(), 0, 0);
+        else if (s == "--seed") session = strtoull(next(), 0, 0);
+        else if (s == "--verify-dps") verify_dps = atoi(next());
+        else if (s == "--selftest") selftest = 1;
+        else if (s == "--bench") bench = atof(next());
+        else if (s == "--ms") target_ms = atof(next());
+        else {
+            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU] [--gpus 0,1,..] [--k 16|32|64]\n"
+                   "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
+                   "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
+                   "'gx ...', 'gy ...', 'qx ...', 'qy ...' (decimal), optional 'k ...' for testing.\n", argv[0]);
+            return 1;
+        }
+    }
+    if (dp < 0 || dp > 32) { fprintf(stderr, "--dp must be 1..32 (0 = automatic)\n"); return 1; }
+    if (K != 16 && K != 32 && K != 64) { fprintf(stderr, "--k must be 16, 32 or 64\n"); return 1; }
+
+    Ctx X;
+    Curve &C = X.C;
+    C = params ? load_params(params) : eccp109();
+    Pt G{C.gx, C.gy, false}, Q{C.qx, C.qy, false};
+    if (bitlen(C.p) > 124 || bitlen(C.n) > 124 || !(C.p & 1)) { fprintf(stderr, "p and n must be odd and at most 124 bits\n"); return 1; }
+    if (!on_curve(C, G) || !on_curve(C, Q)) { fprintf(stderr, "G or Q not on curve\n"); return 1; }
+    if (!pmul(C, C.n, G).inf) { fprintf(stderr, "n*G != O: wrong order\n"); return 1; }
+
+    printf("Curve: p = %s (%d bits)\n       n = %s (%d bits)\n", str(C.p).c_str(), bitlen(C.p), str(C.n).c_str(), bitlen(C.n));
+    printf("       G = (%s, %s)\n       Q = (%s, %s)\n", str(C.gx).c_str(), str(C.gy).c_str(), str(C.qx).c_str(), str(C.qy).c_str());
+
+    // Montgomery constants
+    u128 Rmodp = 1; for (int i = 0; i < 128; i++) Rmodp = addm(Rmodp, Rmodp, C.p);
+    auto mont = [&](u128 x) { return mulm(x, Rmodp, C.p); };
+    u32 inv32 = 1; for (int i = 0; i < 5; i++) inv32 *= 2 - (u32)C.p * inv32;
+    u64 inv64 = 1; for (int i = 0; i < 6; i++) inv64 *= 2 - (u64)C.p * inv64;
+    u32 pinv = 0u - inv32;
+    X.F = HF{C.p, (u64)C.p, (u64)(C.p >> 64), 0ull - inv64, Rmodp};
+    X.nbits = bitlen(C.n);
+    uint4 P4 = to4(C.p), N4 = to4(C.n), One4 = to4(Rmodp), E4 = to4(C.p - 2);
+    int expbits = bitlen(C.p - 2);
+
+    std::mt19937_64 rng(std::random_device{}() ^ ((u64)std::random_device{}() << 32));
+    if (!session) session = rng();
+    auto rand_n = [&](std::mt19937_64 &g) { u128 r = ((u128)g() << 64) | g(); return r % C.n; };
+
+    // ---- iteration function R_j = c_j*G, escape point E = e*G (fixed by table seed)
+    RTab *htab = new RTab;
+    {
+        std::mt19937_64 trng(table_seed);
+        for (int j = 0; j < R_COUNT; j++) {
+            u128 c = rand_n(trng);
+            Pt R = pmul(C, c, G);
+            htab->x[j] = to4(mont(R.x)); htab->y[j] = to4(mont(R.y)); htab->c[j] = to4(c);
+        }
+        u128 e = rand_n(trng);
+        Pt E = pmul(C, e, G);
+        X.Ex = to4(mont(E.x)); X.Ey = to4(mont(E.y)); X.Ec = to4(e);
+    }
+    X.tab = htab;
+    std::vector<uint4> TG(2 * X.nbits), TQ(2 * X.nbits);
+    { Pt g = G, q = Q;
+      for (int i = 0; i < X.nbits; i++) {
+          TG[2 * i] = to4(mont(g.x)); TG[2 * i + 1] = to4(mont(g.y));
+          TQ[2 * i] = to4(mont(q.x)); TQ[2 * i + 1] = to4(mont(q.y));
+          g = padd(C, g, g); q = padd(C, q, q);
+      } }
+
+    // ---- GPUs
+    int ndev = 0; CK(cudaGetDeviceCount(&ndev));
+    std::vector<int> devs;
+    if (gpus.empty()) for (int d = 0; d < ndev; d++) devs.push_back(d);
+    else { std::stringstream ss(gpus); std::string t; while (std::getline(ss, t, ',')) devs.push_back(atoi(t.c_str())); }
+    if (devs.empty()) { fprintf(stderr, "no CUDA GPUs found\n"); return 1; }
+
+    std::vector<int> devblocks(devs.size());
+    u64 all_walks = 0;
+    for (size_t di = 0; di < devs.size(); di++) {
+        int d = devs[di];
+        if (d < 0 || d >= ndev) { fprintf(stderr, "no GPU %d\n", d); return 1; }
+        cudaDeviceProp prop; CK(cudaGetDeviceProperties(&prop, d));
+        devblocks[di] = blocks ? blocks : prop.multiProcessorCount * 2;
+        all_walks += (u64)devblocks[di] * threads * K;
+        printf("GPU %d: %s, %d SMs, sm_%d%d, %d blocks\n", d, prop.name, prop.multiProcessorCount, prop.major, prop.minor, devblocks[di]);
+    }
+    // Distinguished-point rarity: each walk wastes ~2^dp iterations at the end, so pick
+    // dp to keep that near 5% of the expected work (more GPUs -> more walks -> lower dp).
+    {
+        const double exp_it = sqrt(3.14159265358979 * (double)C.n / 4.0);
+        if (!dp) dp = std::max(8, std::min(32, (int)floor(log2(0.05 * exp_it / (double)all_walks))));
+        const double ndps = exp_it / pow(2.0, dp);
+        printf("DP bits: %d -> ~%.3g distinguished points expected (~%.1f GB on disk, ~%.1f GB RAM)\n",
+               dp, ndps, ndps * 48 / 1e9, ndps * 16 / 0.7 / 1e9 * 1.5);
+    }
+    X.dpmask = dp == 32 ? 0xffffffffu : ((1u << dp) - 1);
+
+    // Per GPU: upload constants, self-test device and host arithmetic.
+    for (size_t di = 0; di < devs.size(); di++) {
+        int d = devs[di];
+        CK(cudaSetDevice(d));
+        CK(cudaMemcpyToSymbol(cP, &P4, 16));
+        CK(cudaMemcpyToSymbol(cN, &N4, 16));
+        CK(cudaMemcpyToSymbol(cOne, &One4, 16));
+        CK(cudaMemcpyToSymbol(cExp, &E4, 16));
+        CK(cudaMemcpyToSymbol(cExpBits, &expbits, 4));
+        CK(cudaMemcpyToSymbol(cPinv, &pinv, 4));
+        CK(cudaMemcpyToSymbol(cDPmask, &X.dpmask, 4));
+        CK(cudaMemcpyToSymbol(cNbits, &X.nbits, 4));
+        CK(cudaMemcpyToSymbol(cEx, &X.Ex, 16));
+        CK(cudaMemcpyToSymbol(cEy, &X.Ey, 16));
+        CK(cudaMemcpyToSymbol(cEc, &X.Ec, 16));
+
+        const int T = 4096;
+        std::vector<uint4> ha(T), hb(T), hc(T), hd(T), he(T); std::vector<u128> xa(T), xb(T);
+        for (int i = 0; i < T; i++) {
+            xa[i] = (((u128)rng() << 64) | rng()) % C.p; xb[i] = (((u128)rng() << 64) | rng()) % C.p;
+            if (i == 0) xa[i] = C.p - 1, xb[i] = C.p - 1;
+            if (xa[i] == 0) xa[i] = 1;
+            ha[i] = to4(mont(xa[i])); hb[i] = to4(mont(xb[i]));
+        }
+        uint4 *da, *db, *dc, *dd, *de;
+        CK(cudaMalloc(&da, T * 16)); CK(cudaMalloc(&db, T * 16)); CK(cudaMalloc(&dc, T * 16));
+        CK(cudaMalloc(&dd, T * 16)); CK(cudaMalloc(&de, T * 16));
+        CK(cudaMemcpy(da, ha.data(), T * 16, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(db, hb.data(), T * 16, cudaMemcpyHostToDevice));
+        field_test_kernel<<<(T + 255) / 256, 256>>>(da, db, dc, dd, de, T);
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(hc.data(), dc, T * 16, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hd.data(), dd, T * 16, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(he.data(), de, T * 16, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (int i = 0; i < T; i++) {
+            u128 ma = from4(ha[i]), mb = from4(hb[i]);
+            if (from4(hc[i]) != mont(mulm(xa[i], xb[i], C.p))) bad++;
+            if (from4(hd[i]) != mont(mulm(xa[i], xa[i], C.p))) bad++;
+            if (from4(he[i]) != Rmodp) bad++;
+            if (hmul(X.F, ma, mb) != from4(hc[i])) bad++;
+            if (hmul(X.F, hinv(X.F, ma), ma) != Rmodp) bad++;
+        }
+        cudaFree(da); cudaFree(db); cudaFree(dc); cudaFree(dd); cudaFree(de);
+        if (bad) { fprintf(stderr, "SELF-TEST FAILED on GPU %d: %d field results wrong\n", d, bad); return 1; }
+    }
+    printf("Self-test: device and host field arithmetic OK\n");
+    if (selftest) return 0;
+
+    // ---- DP store (resumable), shared by all GPUs
+    DPHeader hdr{}; memcpy(hdr.magic, "ECRHO03", 8);
+    u128 cv[8] = {C.p, C.a, C.b, C.n, C.gx, C.gy, C.qx, C.qy};
+    memcpy(hdr.curve, cv, sizeof(cv)); hdr.table_seed = table_seed;
+    DPIndex index;
+    u64 nrec = 0;
+    FILE *fdp = nullptr;
+    std::vector<std::pair<u64, FileRec>> pending;   // (old record number, new record) with equal x keys
+    u128 answer = 0;
+    std::atomic<bool> solved(false), stop(false);
+    std::mutex mtx;   // guards index, nrec, fdp, pending, answer, verified
+
+    auto read_rec = [&](u64 i) {
+        FileRec r;
+        fflush(fdp);
+        long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
+        if (fseeko(fdp, off, SEEK_SET) != 0 || fread(&r, sizeof r, 1, fdp) != 1) { fprintf(stderr, "cannot read DP %llu\n", (unsigned long long)i); exit(1); }
+        fseeko(fdp, 0, SEEK_END);
+        return r;
+    };
+    // Replay both segments in parallel and solve; returns true when k is found.
+    auto resolve = [&](const FileRec &r1, const FileRec &r2) -> bool {
+        if (memcmp(&r1.x, &r2.x, 16) != 0) return false;   // only the low 64 bits matched
+        double len = (double)(r1.dp_gi - r1.start_gi) + (double)(r2.dp_gi - r2.start_gi);
+        printf("\nCollision! Replaying both walks on the CPU (%.3g iterations total)...\n", len);
+        fflush(stdout);
+        auto t0 = std::chrono::steady_clock::now();
+        Replayed e1, e2;
+        std::thread th([&] { e1 = replay(X, r1); });
+        e2 = replay(X, r2);
+        th.join();
+        printf("Replay took %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (!e1.ok || !e2.ok) { fprintf(stderr, "warning: replay did not reproduce a DP\n"); return false; }
+        u128 k;
+        if (try_solve(C, e1, e2, k)) { answer = k; return true; }
+        fprintf(stderr, "warning: degenerate collision, continuing\n");
+        return false;
+    };
+
+    if (!bench) {
+        fdp = fopen(dpfile, "r+b");
+        if (fdp) {
+            DPHeader h;
+            if (fread(&h, sizeof h, 1, fdp) != 1 || memcmp(&h, &hdr, offsetof(DPHeader, dp)) != 0) {
+                fprintf(stderr, "%s is from a different curve, table seed or program version; use another --dpfile\n", dpfile);
+                return 1;
+            }
+            FileRec r;
+            while (fread(&r, sizeof r, 1, fdp) == 1) {
+                long long old = index.insert(DPIndex::key(r.x), nrec);
+                if (old >= 0) pending.push_back({(u64)old, r});
+                nrec++;
+            }
+            long long want = (long long)sizeof(DPHeader) + (long long)nrec * sizeof(FileRec);
+            if (ftruncate(fileno(fdp), want) != 0) { fprintf(stderr, "cannot truncate %s\n", dpfile); return 1; }
+            fseeko(fdp, 0, SEEK_END);
+            printf("Resumed %llu distinguished points from %s\n", (unsigned long long)nrec, dpfile);
+            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.first), pr.second)) solved = true;
+            pending.clear();
+        } else {
+            fdp = fopen(dpfile, "w+b");
+            if (!fdp) { fprintf(stderr, "cannot write %s\n", dpfile); return 1; }
+            hdr.dp = dp;
+            fwrite(&hdr, sizeof hdr, 1, fdp); fflush(fdp);
+        }
+    }
+    const u64 loaded = nrec;
+    const double expected = sqrt(3.14159265358979 * (double)C.n / 4.0);   // negation map: sqrt(pi*n/4)
+
+    // ---- one worker thread per GPU
+    const size_t G_N = devs.size();
+    std::vector<std::atomic<u64>> dev_steps(G_N), dev_dps(G_N);
+    std::vector<double> bench_rate(G_N, 0.0);
+    u64 total_walks = 0;
+    for (size_t di = 0; di < G_N; di++) { dev_steps[di] = 0; dev_dps[di] = 0; total_walks += (u64)devblocks[di] * threads * K; }
+    int verified = 0;
+    auto t_start = std::chrono::steady_clock::now();
+
+    auto worker = [&](size_t di) {
+        const int d = devs[di], nb = devblocks[di];
+        CK(cudaSetDevice(d));
+        const u64 dsession = session + (u64)di * 0x9E3779B97F4A7C15ull;   // distinct walks per GPU
+        CK(cudaMemcpyToSymbol(cSeed, &dsession, 8));
+        const u32 nwalks = (u32)nb * threads * K;
+        RTab *dtab; CK(cudaMalloc(&dtab, sizeof(RTab)));
+        CK(cudaMemcpy(dtab, htab, sizeof(RTab), cudaMemcpyHostToDevice));
+        uint4 *dX, *dY, *dTG, *dTQ; u64 *dCX, *dSG; u32 *dRC; DPRec *dOut; u32 *dCnt;
+        const u32 cap = 1u << 18;
+        CK(cudaMalloc(&dX, (size_t)nwalks * 16)); CK(cudaMalloc(&dY, (size_t)nwalks * 16));
+        CK(cudaMalloc(&dCX, (size_t)nwalks * 8)); CK(cudaMemset(dCX, 0, (size_t)nwalks * 8));
+        CK(cudaMalloc(&dSG, (size_t)nwalks * 8)); CK(cudaMemset(dSG, 0, (size_t)nwalks * 8));
+        CK(cudaMalloc(&dRC, (size_t)nwalks * 4)); CK(cudaMemset(dRC, 0, (size_t)nwalks * 4));
+        CK(cudaMalloc(&dTG, TG.size() * 16)); CK(cudaMalloc(&dTQ, TQ.size() * 16));
+        CK(cudaMalloc(&dOut, (size_t)cap * sizeof(DPRec))); CK(cudaMalloc(&dCnt, 4));
+        CK(cudaMemcpy(dTG, TG.data(), TG.size() * 16, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dTQ, TQ.data(), TQ.size() * 16, cudaMemcpyHostToDevice));
+        CK(cudaMemset(dCnt, 0, 4));
+        init_kernel<<<(nwalks + 255) / 256, 256>>>(dX, dY, dTG, dTQ, nwalks);
+        CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+
+        std::vector<DPRec> hOut;
+        std::vector<FileRec> frec;
+        int iters = 8;
+        u64 iter_base = 0;
+        double b_steps = 0, b_time = 0;
+        auto w0 = std::chrono::steady_clock::now();
+        while (!solved && !stop) {
+            auto l0 = std::chrono::steady_clock::now();
+            if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 32) launch_walk<32>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else launch_walk<64>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+            auto l1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(l1 - l0).count();
+            dev_steps[di] += (u64)nwalks * iters;
+            iter_base += iters;
+            if (std::chrono::duration<double>(l1 - w0).count() > 2) {   // skip warm-up for the benchmark
+                b_steps += (double)nwalks * iters; b_time += ms / 1000; bench_rate[di] = b_steps / b_time;
+            }
+
+            u32 cnt; CK(cudaMemcpy(&cnt, dCnt, 4, cudaMemcpyDeviceToHost));
+            if (cnt) {
+                if (cnt > cap) { fprintf(stderr, "warning: DP buffer overflow (%u > %u), raise --dp\n", cnt, cap); cnt = cap; }
+                hOut.resize(cnt);
+                CK(cudaMemcpy(hOut.data(), dOut, (size_t)cnt * sizeof(DPRec), cudaMemcpyDeviceToHost));
+                CK(cudaMemset(dCnt, 0, 4));
+                frec.resize(cnt);
+                for (u32 i = 0; i < cnt; i++) {
+                    const DPRec &r = hOut[i];
+                    frec[i] = FileRec{r.x, dsession, r.start_gi, r.dp_gi, r.walk, r.rc};
+                }
+                dev_dps[di] += cnt;
+                std::lock_guard<std::mutex> lk(mtx);
+                if (!bench) { fwrite(frec.data(), sizeof(FileRec), cnt, fdp); fflush(fdp); }
+                for (u32 i = 0; i < cnt; i++) {
+                    if (verified < verify_dps) {
+                        Replayed e = replay(X, frec[i]);
+                        Pt Xp = e.ok ? padd(C, pmul(C, e.a, G), pmul(C, e.b, Q)) : Pt{0, 0, true};
+                        if (!e.ok || Xp.inf || Xp.x != e.x || Xp.y != e.y) { fprintf(stderr, "DP VERIFY FAILED (GPU %d)\n", d); exit(1); }
+                        if (++verified == verify_dps) printf("Verified %d DPs by CPU replay\n", verified);
+                    }
+                    if (bench) continue;
+                    long long old = index.insert(DPIndex::key(frec[i].x), nrec + i);
+                    if (old >= 0) pending.push_back({(u64)old, frec[i]});
+                }
+                if (!bench) nrec += cnt;
+                for (auto &pr : pending) if (!solved && resolve(read_rec(pr.first), pr.second)) solved = true;
+                pending.clear();
+            }
+            if (ms < target_ms * 0.5 && iters < (1 << 20)) iters *= 2;
+            else if (ms > target_ms * 2 && iters > 1) iters /= 2;
+        }
+    };
+
+    if (!solved) {
+        printf("Walks: %llu over %zu GPU(s) (K=%d), DP bits: %d\n", (unsigned long long)total_walks, G_N, K, dp);
+        printf("Expected work (negation map): ~2^%.2f iterations\n\n", log2(expected));
+        fflush(stdout);
+        std::vector<std::thread> threads_v;
+        for (size_t di = 0; di < G_N; di++) threads_v.emplace_back(worker, di);
+        auto tlast = std::chrono::steady_clock::now();
+        while (!solved) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            auto now = std::chrono::steady_clock::now();
+            double el = std::chrono::duration<double>(now - t_start).count();
+            if (bench && el > bench) {
+                stop = true;
+                for (auto &t : threads_v) t.join();
+                double rate = 0;
+                for (size_t di = 0; di < G_N; di++) {
+                    printf("bench: GPU %d  %.4e iterations/s\n", devs[di], bench_rate[di]);
+                    rate += bench_rate[di];
+                }
+                printf("bench: total %.4e iterations/s (%.4e effective steps/s with negation map), K=%d\n", rate, rate * sqrt(2.0), K);
+                printf("expected time for this curve: %.1f days\n", expected / rate / 86400.0);
+                return 0;
+            }
+            if (!bench && std::chrono::duration<double>(now - tlast).count() > 5) {
+                tlast = now;
+                u64 steps = 0, dps = 0;
+                for (size_t di = 0; di < G_N; di++) { steps += dev_steps[di]; dps += dev_dps[di]; }
+                double rate = steps / el;
+                double total = steps + (double)loaded * pow(2.0, dp);
+                u64 stored; { std::lock_guard<std::mutex> lk(mtx); stored = nrec; }
+                printf("[%8.0fs] %.3e it/s | 2^%.2f it | %llu DPs (%llu stored) | %.4f%% of expected | ETA(expected) %.1f days\n",
+                       el, rate, log2(std::max(total, 1.0)), (unsigned long long)dps, (unsigned long long)stored, 100.0 * total / expected,
+                       std::max(0.0, expected - total) / std::max(rate, 1.0) / 86400.0);
+                fflush(stdout);
+            }
+        }
+        for (auto &t : threads_v) t.join();
+    }
+    if (fdp) fclose(fdp);
+
+    printf("\n*** SOLVED ***\nk = %s\n", str(answer).c_str());
+    Pt chk = pmul(C, answer, G);
+    printf("check k*G == Q: %s\n", (chk.x == C.qx && chk.y == C.qy) ? "yes" : "NO");
+    if (C.has_k) printf("expected k = %s (%s)\n", str(C.k_known).c_str(), C.k_known == answer ? "match" : "MISMATCH");
+    std::string keyfile = std::string(dpfile) + ".key";
+    if (FILE *kf = fopen(keyfile.c_str(), "w")) {
+        fprintf(kf, "%s\n", str(answer).c_str()); fclose(kf);
+        printf("private key saved to %s\n", keyfile.c_str());
+    }
+    return 0;
+}

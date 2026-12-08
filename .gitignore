@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+
+# Solver progress, logs and found private keys (personal)
+runs/
+*.bin
+*.bin.key
+*.key
+*.log
+*.old-version
+
+# Test curves
+tests/
+
+# Build output
+rho
+.build-config
+.venv-cuda/

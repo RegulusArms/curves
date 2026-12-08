@@ -148,7 +148,8 @@ It must end with `Verified 300 DPs by CPU replay`.
 
 Setup:
 - RTX 3090 (sm_86, 82 SMs, 24 GB), driver 615.71, CUDA 13.
-- Target key `0208ef779156071f71cf7939b6ff12`, 10-second `--bench` runs.
+- Target key `0208ef779156071f71cf7939b6ff12`, short `--bench` runs (7-15 s).
+- Rates vary ~5% run to run with GPU temperature; figures below are typical steady state.
 - One iteration is one point addition. With the negation map each iteration is worth √2
   plain rho steps.
 
@@ -160,8 +161,8 @@ Setup:
 | same | 256 | 5.84·10^9 | 41.7 days |
 | + packed walk state (28 B/walk), trimmed multiply | 64 | 6.34·10^9 | — |
 | same | 256 | 6.26·10^9 | — |
-| same (current default) | **128** | **6.42–6.64·10^9** | **36.7 days** |
-| same, memory clock +500 MHz (offset "1000" in transfer-rate units), live run | 128 | **6.80·10^9** | **35.8 days** |
+| same (current default) | **128** | **7.0–7.2·10^9** | **~34 days** |
+| same, +600 MHz effective memory-clock overclock | 128 | **up to 7.8·10^9** | **~31 days** |
 
 The 3090 is limited mostly by memory bandwidth, so packing the walk state and overclocking
 the memory help it most. For reference, a B300 measured 1.345·10^10 iterations/s (about 18

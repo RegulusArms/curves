@@ -165,36 +165,65 @@ Setup:
 
 The 3090 is limited mostly by memory bandwidth, so packing the walk state and overclocking
 the memory help it most. For reference, a B300 measured 1.345·10^10 iterations/s (about 18
-days) on the build before these optimizations.
+days alone) on the build before these optimizations. See below for 2 × B300 on the current
+build.
 
 Estimate for any GPU or cluster: expected time ≈ 2.1·10^16 / (total iterations/s). Add the
 detection delay: about 2^dp × (walks / iterations/s) seconds, where the solver prints its
 walk count at startup.
 
+## Benchmarks: 2 × B300 SXM6 (sm_103, 148 SMs each), CUDA 13.2
+
+| K | Iterations/s (both GPUs) | Walks | Expected work | + detection delay at dp 25 | Expected total |
+|---|---|---|---|---|---|
+| 64 | 2.395·10^10 | 9.7 M | 10.2 days | 0.16 days | 10.4 days |
+| 128 | 2.865·10^10 | 19.4 M | 8.5 days | 0.26 days | 8.8 days |
+| **256** | **3.213·10^10** | 38.8 M | 7.6 days | 0.47 days | **8.1 days** |
+
+The B300 gains much more from a large K than the 3090 does, since the shared inversion
+is a bigger share of its work. Command for this pod:
+
+```bash
+RHO_ARGS="--dp 25 --k 256" ./run.sh 0208ef779156071f71cf7939b6ff12
+```
+
+**Detection delay:** a collision is noticed only when both colliding walks reach their next
+DP. That costs about walks × 2^dp extra iterations, during which every GPU keeps running.
+More walks (larger K, more GPUs) make the delay longer. Pick K by the lowest *total*, not the
+highest speed:
+total ≈ (2.1·10^16 + walks × 2^dp) / (iterations/s). The solver prints its walk count
+at startup.
+
+Always pass `--dp 25` explicitly. `bench` picks its own dp from the walk count (24 or 26
+above), and a run must use the same dp as the other machines.
+
 ## Estimates: 16 × RTX 5090 vs 16 × B300
 
-Time to break one ECCp-109 key, for each setup running alone. Both use `--dp 25 --k 32`;
-the small K keeps the delay between the collision and its detection to about 2 hours.
+Time to break one ECCp-109 key, for each setup running alone at `--dp 25`. With 16 GPUs
+the detection delay is large, so a smaller K wins here even though it runs slower.
 
-| | 16 × RTX 5090 | 16 × B300 |
+| | 16 × RTX 5090, `--k 64` | 16 × B300, `--k 128` |
 |---|---|---|
-| Speed per GPU | ~1.5·10^10 it/s (**estimate**, not yet measured) | 1.345·10^10 it/s (**measured**, older build) |
-| Total speed | ~2.4·10^11 it/s | ~2.15·10^11 it/s |
-| 25% chance of the key by | ~17 h | ~18 h |
-| 50% chance by | ~25 h | ~27 h |
-| Average | **~26 h** | **~29 h** |
-| 75% chance by | ~34 h | ~38 h |
-| 90% chance by | ~44 h | ~48 h |
-| 99% chance by | ~61 h | ~68 h |
-| GPU-hours (average) | ~420 | ~465 |
-| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$170–380** | at ~$9/h: **~$4,200** |
+| Speed per GPU | ~1.45·10^10 it/s (**estimate**, not yet measured) | 1.43·10^10 it/s (**measured**) |
+| Total speed | ~2.3·10^11 it/s | ~2.3·10^11 it/s |
+| Detection delay | ~3.6 h | ~6.3 h |
+| 25% chance of the key by | ~19 h | ~22 h |
+| 50% chance by | ~27 h | ~30 h |
+| Average | **~29 h** | **~32 h** |
+| 75% chance by | ~37 h | ~40 h |
+| 90% chance by | ~47 h | ~50 h |
+| 99% chance by | ~65 h | ~68 h |
+| GPU-hours (average) | ~460 | ~510 |
+| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$190–420** | at ~$9/h: **~$4,600** |
 
-Cost scales with the run's actual length: a 90% run costs about 1.7× the average.
+For 16 × B300, K=128 beats K=256 (average ~34 h, with an 11 h delay) and K=64 (~34 h, slower
+GPUs).
 
 Caveats:
-- The 5090 speed is extrapolated from the RTX 3090 results above. The B300 speed was
-  measured before the last round of optimizations, which may make it 10–20% faster. Run
-  `./run.sh bench 15` on the actual hardware and scale these times by the measured speed.
+- The 5090 speed is extrapolated from the RTX 3090 results above. On the 3090, K=64 is only
+  ~3% slower than K=128, so K=64 is assumed for the 5090. On the B300, K=64 was 17% slower.
+  Bench K=64 and K=128 on a 5090 and use the formula above to choose.
+- Cost scales with the run's actual length: a 90% run costs about 1.7× the average.
 - The two setups can be combined: run both at once on the same `--dp` and use `pull` to
   merge the DPs. The time then follows the total speed.
 - Prices change. The hourly rates above are examples, not quotes. The 5090s do about as

@@ -199,6 +199,10 @@ case "${1:-}" in
     fi
     remote="$REMOTE_DIR/$DPFILE"
     name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -d '\n' | tr -c 'A-Za-z0-9._-' '_')
+    # vast.ai-style proxies put many machines behind one host, told apart by port: name by host-port
+    # (a file from before this, named by host only, keeps being used)
+    port=$(printf '%s' "$SSH_CMD" | grep -oE '(^| )-p *[0-9]+' | grep -oE '[0-9]+' | head -1)
+    [ -n "$port" ] && [ ! -f "$RUNDIR/imports/$name.bin" ] && name=$name-$port
     dest="$RUNDIR/imports/$name.bin"
     mkdir -p "$RUNDIR/imports"
     echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-30}s (Ctrl-C to stop)"

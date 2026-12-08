@@ -1,0 +1,201 @@
+# ECCp-109 Pollard rho on NVIDIA GPUs
+
+Recovers the private key k from a public key Q = k·G on the Certicom ECCp-109 curve. It uses
+parallel Pollard rho with distinguished points and the negation map, the same method used
+to solve the original challenge in 2002. Once the key is found, `run.sh sign` proves it by
+signing a message of your choice with ECDSA.
+
+Expected work: √(πn/4) ≈ 2^54.2 ≈ 2.1·10^16 iterations. Rho is random, so the real run can
+be shorter or longer:
+
+| Chance of having the key | After this fraction of the expected work |
+|---|---|
+| 25% | 0.61× |
+| 50% | 0.94× |
+| 75% | 1.33× |
+| 90% | 1.71× |
+| 99% | 2.42× |
+
+## Quick start (any Linux machine with an NVIDIA GPU)
+
+```bash
+./run.sh setup                                  # detect GPUs, get a CUDA compiler, build, self-test
+./run.sh bench                                  # speed and expected solve time
+./run.sh 0208ef779156071f71cf7939b6ff12         # solve a public key (Ctrl-C and re-run to resume)
+./run.sh sign "any message" 0208ef779156071f71cf7939b6ff12     # once solved
+./run.sh verify "any message" R S 0208ef779156071f71cf7939b6ff12
+```
+
+The public key can be written as `X Y`, `X,Y` (decimal or 0x hex), or SEC1 hex (`04XXYY`,
+or compressed `02XX`/`03XX`). Running `./run.sh` with no key solves the original challenge
+key.
+
+Progress for each key is kept under `runs/<qx>/`:
+
+| File | Contents |
+|---|---|
+| `dps.bin` | distinguished points (DPs) |
+| `rho.log` | log |
+| `imports/` | DP files from other machines |
+| `dps.bin.key` | the private key, once found |
+
+`runs/` is in `.gitignore`.
+
+## Running on RunPod
+
+### 1. Create the pod
+- **Template:** any RunPod PyTorch / CUDA template. run.sh uses the `nvcc` that comes with
+  it when it can build for your GPU. Otherwise it installs a matching compiler (conda, or
+  pip wheels) in about 3 minutes.
+- **GPUs:** any NVIDIA GPU works. Every GPU in the pod is used automatically.
+- **SSH:** you need the **"SSH over exposed TCP"** command, in the form
+  `ssh root@<IP> -p <PORT>`. The `ssh.runpod.io` proxy only gives an interactive shell, so
+  `pull` cannot use it.
+
+### 2. Get the project onto the pod
+The project lives at `/curves` on the pod. `/workspace/curves` also works; `pull` finds
+either.
+
+```bash
+ssh root@<IP> -p <PORT>
+git clone https://github.com/RegulusArms/curves.git /curves     # first time
+cd /curves && git pull                                          # later, to update
+```
+
+If the repository is private, the pod needs access: use a GitHub token or a deploy key.
+Without git, copy the files from your own machine instead:
+`scp -P <PORT> Makefile run.sh rho.cu ecdsa.py root@<IP>:/curves/`
+
+### 3. Start the solver on the pod
+Run it inside `tmux`, so it keeps going when your SSH session closes:
+
+```bash
+ssh root@<IP> -p <PORT>
+apt-get install -y tmux >/dev/null 2>&1; tmux new -s rho        # reattach later: tmux attach -t rho
+cd /curves
+./run.sh bench 15                                               # optional: check speed
+RHO_ARGS="--dp 25" ./run.sh 0208ef779156071f71cf7939b6ff12
+```
+
+Detach from tmux with `Ctrl-B` then `D`. The solver prints its speed, the DP count and the
+ETA every 5 seconds.
+
+**Every machine working on the same key must use the same `--dp`.** Two walks that meet are
+only detected if both use the same DP rule. This project uses `--dp 25`. On your own machine
+run.sh copies the dp from the files in `imports/` automatically. A resumed run keeps the dp
+of its existing `dps.bin`.
+
+### 4. Copy the pod's progress to your own machine
+Run this on your machine, in its own terminal, and leave it running:
+
+```bash
+./run.sh pull "ssh -p <PORT> root@<IP>" 0208ef779156071f71cf7939b6ff12
+```
+
+Every 30 seconds it:
+- appends the pod's new DPs to `runs/<qx>/imports/remote-<IP>.bin`. Only whole records are
+  copied, and an interrupted copy resumes;
+- checks whether the pod has found the key. If it has, the pull saves the key locally,
+  prints it and stops.
+
+If your own solver is running, it reads the imported files every 30 seconds and looks for
+collisions across all machines. Your machine then finds the key itself, even when the
+colliding DPs came from two different machines.
+
+Set `PULL_EVERY=60` (seconds) for a slower pull. With several pods, run one pull per pod;
+each gets its own file.
+
+The pull also serves as a **backup**: stopping a RunPod pod wipes its container disk, but
+the DPs already on your machine still count.
+
+### 5. Updating the program on a running pod
+1. Run `git pull` in `/curves` on the pod.
+2. Ctrl-C the solver.
+3. Re-run the same command. It rebuilds and resumes from `dps.bin`.
+
+New builds stay compatible with old DP files whenever the walk is unchanged. If it ever
+changes, the program refuses the old file instead of mixing them.
+
+Each restart discards the walks that have not reached a DP yet, about walks × 2^dp
+iterations. That is a few hours of GPU time on a big GPU, so avoid frequent restarts.
+
+### 6. Prove the solve
+```bash
+./run.sh sign "solved by me, 2026-12-07" 0208ef779156071f71cf7939b6ff12   # prints R and S
+./run.sh verify "solved by me, 2026-12-07" <R> <S> 0208ef779156071f71cf7939b6ff12
+```
+`verify` needs only the public key, so anyone can check the signature.
+
+## Options
+
+| Setting | Effect |
+|---|---|
+| `RHO_ARGS="--dp N"` | DP bits (0 = automatic). Must match across machines. |
+| `RHO_ARGS="--k 32\|64\|128\|256"` | walks per GPU thread (default 128). Fewer walks cut the wait between the collision and its detection on large multi-GPU runs, at a small speed cost. |
+| `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
+| `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
+| `NVCC_PATH=/path/to/nvcc` | use this compiler |
+| `REMOTE_DIR=/path` | project location on the remote machine, for `pull` |
+| `PULL_EVERY=N` | seconds between pulls (default 30) |
+
+**Correctness check for a new machine or overclock (30 s):**
+```bash
+./rho --params runs/<qx>/params.txt --bench 30 --dp 16 --verify-dps 300
+```
+It must end with `Verified 300 DPs by CPU replay`.
+
+## Benchmarks: RTX 3090
+
+Setup:
+- RTX 3090 (sm_86, 82 SMs, 24 GB), driver 615.71, CUDA 13.
+- Target key `0208ef779156071f71cf7939b6ff12`, 10-second `--bench` runs.
+- One iteration is one point addition. With the negation map each iteration is worth √2
+  plain rho steps.
+
+| Build | K | Iterations/s | Expected solve time |
+|---|---|---|---|
+| Start of tuning (fused batched inversion, PTX multiply) | 64 | 5.45·10^9 | 44.7 days |
+| + skip final reductions where the result only feeds another multiply | 64 | 5.55·10^9 | 43.9 days |
+| same | 128 | 5.64·10^9 | 43.2 days |
+| same | 256 | 5.84·10^9 | 41.7 days |
+| + packed walk state (28 B/walk), trimmed multiply | 64 | 6.34·10^9 | — |
+| same | 256 | 6.26·10^9 | — |
+| same (current default) | **128** | **6.42–6.64·10^9** | **36.7 days** |
+| same, memory clock +500 MHz (offset "1000" in transfer-rate units), live run | 128 | **6.80·10^9** | **35.8 days** |
+
+The 3090 is limited mostly by memory bandwidth, so packing the walk state and overclocking
+the memory help it most. For reference, a B300 measured 1.345·10^10 iterations/s (about 18
+days) on the build before these optimizations.
+
+Estimate for any GPU or cluster: expected time ≈ 2.1·10^16 / (total iterations/s). Add the
+detection delay: about 2^dp × (walks / iterations/s) seconds, where the solver prints its
+walk count at startup.
+
+## Estimates: 16 × RTX 5090 vs 16 × B300
+
+Time to break one ECCp-109 key, for each setup running alone. Both use `--dp 25 --k 32`;
+the small K keeps the delay between the collision and its detection to about 2 hours.
+
+| | 16 × RTX 5090 | 16 × B300 |
+|---|---|---|
+| Speed per GPU | ~1.5·10^10 it/s (**estimate**, not yet measured) | 1.345·10^10 it/s (**measured**, older build) |
+| Total speed | ~2.4·10^11 it/s | ~2.15·10^11 it/s |
+| 25% chance of the key by | ~17 h | ~18 h |
+| 50% chance by | ~25 h | ~27 h |
+| Average | **~26 h** | **~29 h** |
+| 75% chance by | ~34 h | ~38 h |
+| 90% chance by | ~44 h | ~48 h |
+| 99% chance by | ~61 h | ~68 h |
+| GPU-hours (average) | ~420 | ~465 |
+| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$170–380** | at ~$9/h: **~$4,200** |
+
+Cost scales with the run's actual length: a 90% run costs about 1.7× the average.
+
+Caveats:
+- The 5090 speed is extrapolated from the RTX 3090 results above. The B300 speed was
+  measured before the last round of optimizations, which may make it 10–20% faster. Run
+  `./run.sh bench 15` on the actual hardware and scale these times by the measured speed.
+- The two setups can be combined: run both at once on the same `--dp` and use `pull` to
+  merge the DPs. The time then follows the total speed.
+- Prices change. The hourly rates above are examples, not quotes. The 5090s do about as
+  much work as the B300s for roughly 1/10–1/20 of the price.

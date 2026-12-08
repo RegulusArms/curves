@@ -59,6 +59,7 @@ for _c in CURVES.values():
 DRAND_CHAIN = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"   # quicknet
 DRAND_GENESIS, DRAND_PERIOD = 1692803367, 3
 DRAND_URLS = ["https://api.drand.sh", "https://drand.cloudflare.com", "https://api2.drand.sh"]
+UA = {"user-agent": "curves-rho"}   # some mirrors refuse Python's default user agent
 SITE = "https://ecdlp.live"
 
 
@@ -213,7 +214,7 @@ def drand_randomness(rnd):
     err = None
     for base in DRAND_URLS:
         try:
-            with urllib.request.urlopen(f"{base}/{DRAND_CHAIN}/public/{rnd}", timeout=10) as r:
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/{DRAND_CHAIN}/public/{rnd}", headers=UA), timeout=10) as r:
                 j = json.load(r)
             if int(j["round"]) == rnd:
                 return bytes.fromhex(j["randomness"])
@@ -313,7 +314,7 @@ def clock_offset():
     def latest():
         for base in DRAND_URLS:
             try:
-                with urllib.request.urlopen(f"{base}/{DRAND_CHAIN}/public/latest", timeout=5) as r:
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/{DRAND_CHAIN}/public/latest", headers=UA), timeout=5) as r:
                     return int(json.load(r)["round"])
             except Exception:
                 continue
@@ -357,6 +358,68 @@ def wait_for_next_round(rnd=None):
             time.sleep(0.2)
 
 
+# ---------------------------------------------------------------- the race: kept-alive connections
+class Conn:
+    """One HTTPS connection kept open between requests (a new one costs a TCP and TLS handshake,
+    100-1000 ms); reopened once if the server has closed it."""
+    def __init__(self, host):
+        import http.client, threading
+        self.host, self.c, self.lock, self.hc = host, None, threading.Lock(), http.client
+
+    def request(self, method, path, body=None, headers=None, timeout=5):
+        h = dict(UA); h.update(headers or {})
+        with self.lock:
+            for attempt in (0, 1):
+                try:
+                    if self.c is None:
+                        self.c = self.hc.HTTPSConnection(self.host, timeout=timeout)
+                    self.c.request(method, path, body=body, headers=h)
+                    r = self.c.getresponse()
+                    return r.status, r.read()
+                except (self.hc.HTTPException, OSError):
+                    try:
+                        self.c.close()
+                    except Exception:
+                        pass
+                    self.c = None
+                    if attempt:
+                        raise
+
+
+def race_round(rnd, conns, start, poll=0.015):
+    """Poll every mirror in parallel from `start` (local time) until one has round `rnd`.
+    Returns (randomness, mirror host, local time it arrived)."""
+    import threading, time
+    found, done = [], threading.Event()
+
+    def run(cn):
+        while not done.is_set():
+            gap = start - time.time()
+            if gap > 0.3:   # not yet: keep the connection warm without hammering
+                try:
+                    cn.request("GET", f"/{DRAND_CHAIN}/public/latest")
+                except Exception:
+                    pass
+                time.sleep(min(1.0, gap - 0.25))
+                continue
+            try:
+                st, data = cn.request("GET", f"/{DRAND_CHAIN}/public/{rnd}")
+                if st == 200:
+                    j = json.loads(data)
+                    if int(j["round"]) == rnd and not done.is_set():
+                        found.append((bytes.fromhex(j["randomness"]), cn.host, time.time()))
+                        done.set()
+                        return
+            except Exception:
+                time.sleep(0.05)
+            time.sleep(poll)
+
+    for cn in conns:
+        threading.Thread(target=run, args=(cn,), daemon=True).start()
+    done.wait()
+    return found[0]
+
+
 def submission(name, c, d, rnd, handle):
     Q = mul(c, d, (c["gx"], c["gy"]))
     msg = canonical_message(name, rnd, handle)
@@ -373,20 +436,56 @@ def check_handle(h):
 
 
 def arm(name, c, a):
-    """Wait for the round, hand its key to the waiting solver, then sign (and post) its answer at once."""
-    import time
+    """Wait for the round, hand its key to the waiting solver, then sign (and post) its answer at once.
+    Connections to the drand mirrors and to ecdlp.live are opened beforehand and kept warm, the
+    mirrors are polled in parallel from just before the round's time, and the answer file is
+    watched every 0.5 ms. Prints when each step happened, in ms after the round's time."""
+    import threading, time
     if a.handle:
         check_handle(a.handle)
-    rnd, R = wait_for_next_round(a.round)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rnd = a.round or round_for_day(now.date() + datetime.timedelta(days=1))
+    try:
+        off = clock_offset()
+        print(f"clock check: {off:+.2f} s against drand ({'fine: includes the network delay' if off >= 0 else 'clock BEHIND: polling starts that much earlier'})",
+              file=sys.stderr)
+    except RuntimeError as e:
+        off = 0.0
+        print(f"clock check skipped: {e}", file=sys.stderr)
+    t_round = round_time(rnd)               # the round's time (00:00 UTC for a daily key)
+    start = t_round - 0.05 + min(off, 0.0)  # local time to start fast polling
+    while True:                             # sleep until 20 s before, showing a countdown
+        left = start - 20 - time.time()
+        if left <= 0:
+            break
+        print(f"waiting for drand round {rnd}: {int(left + 20) // 3600}h {int(left + 20) % 3600 // 60:02d}m {int(left + 20) % 60:02d}s ",
+              file=sys.stderr, end="\r", flush=True)
+        time.sleep(min(left, 30))
+    print(file=sys.stderr)
+    mirrors = [Conn(u.split("://", 1)[1]) for u in DRAND_URLS]
+    site = Conn(SITE.split("://", 1)[1])
+    warm_stop = threading.Event()
+
+    def keep_site_warm():   # a cheap request every few seconds keeps the connection open
+        while not warm_stop.is_set():
+            try:
+                site.request("HEAD", "/")
+            except Exception:
+                pass
+            warm_stop.wait(4)
+    if a.handle and a.submit:
+        threading.Thread(target=keep_site_warm, daemon=True).start()
+    R, host, t_drand = race_round(rnd, mirrors, start)
     Q = target_key(c, rnd, R)
     tmp = a.keyfile + ".tmp"
     with open(tmp, "w") as f:
         f.write(f"{Q[0]} {Q[1]}\n")
     os.replace(tmp, a.keyfile)
-    t0 = time.time()
-    print(f"{time.strftime('%H:%M:%S', time.gmtime())} UTC: round {rnd} key {encode(c, Q)} handed to the solver", flush=True)
+    t_key = time.time()
     with open(a.keyfile + ".round", "w") as f:   # for run.sh, to file the result under runs/<qx>
         f.write(f"{rnd} {Q[0]},{Q[1]}\n")
+    ms = lambda t: f"{(t - t_round) * 1000:+.0f} ms"
+    print(f"round {rnd} from {host} at {ms(t_drand)}; key {encode(c, Q)} handed to the solver at {ms(t_key)}", flush=True)
     while True:
         try:
             d = int(open(a.answer).read().split()[0])
@@ -399,19 +498,30 @@ def arm(name, c, a):
             except ProcessLookupError:
                 time.sleep(0.2)   # it may have written the answer as it exited
                 if not os.path.exists(a.answer):
+                    warm_stop.set()
                     sys.exit("the solver stopped without an answer")
-        time.sleep(0.005)
+        time.sleep(0.0005)
+    t_ans = time.time()
     if mul(c, d, (c["gx"], c["gy"])) != Q:
+        warm_stop.set()
         sys.exit(f"the solver's answer {d} does not match the key")
-    dt = time.time() - t0
-    print(f"solved {f'{dt * 1000:.0f} ms' if dt < 1 else f'{dt:.2f} s'} after the key was handed over ({time.strftime('%H:%M:%S', time.gmtime())} UTC)", flush=True)
     if not a.handle:
+        warm_stop.set()
+        print(f"solved at {ms(t_ans)} ({(t_ans - t_key) * 1000:.0f} ms after the key was handed over)")
         return
     msg, body = submission(name, c, d, rnd, a.handle)
+    t_sig = time.time()
     if a.submit:
-        status, text = post_json("/api/submissions", body)
-        print(f"submitted {msg}\necdlp.live answered {status}: {text}", flush=True)
-        sys.exit(0 if status in (200, 201, 202) else 1)
+        path = "/api/verify" if a.verify_post else "/api/submissions"
+        st, text = site.request("POST", path, json.dumps(body).encode(), {"content-type": "application/json"}, timeout=30)
+        t_post = time.time()
+        warm_stop.set()
+        print(f"solved at {ms(t_ans)}, signed at {ms(t_sig)}, ecdlp.live answered at {ms(t_post)} "
+              f"(the request took {(t_post - t_sig) * 1000:.0f} ms)\n{'checked (rehearsal, nothing recorded)' if a.verify_post else 'submitted'} {msg}\n"
+              f"ecdlp.live answered {st}: {text.decode(errors='replace')}", flush=True)
+        sys.exit(0 if st in (200, 201, 202) else 1)
+    warm_stop.set()
+    print(f"solved at {ms(t_ans)}, signed at {ms(t_sig)}")
     print(f"message:   {msg}\nsignature: {body['signature_hex']}\npublic key: {body['public_key_hex']}")
 
 
@@ -428,6 +538,7 @@ def main():
     ap.add_argument("--answer", help="arm: the file the solver writes the private key to")
     ap.add_argument("--pid", type=int, help="arm: the solver's process id (stop waiting if it exits)")
     ap.add_argument("--submit", action="store_true", help="arm: post the solution to ecdlp.live (default: print it)")
+    ap.add_argument("--verify-post", action="store_true", help="arm: post to /api/verify instead (a rehearsal: nothing is recorded)")
     a = ap.parse_intermixed_args()
 
     if a.cmd == "list":

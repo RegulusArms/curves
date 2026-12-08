@@ -19,3 +19,7 @@ rho
 .venv-cuda/
 .tune-cache
 tables/
+
+# Personal settings (template: .env-template)
+.env
+.env.tmp

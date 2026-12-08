@@ -46,7 +46,15 @@ RHO_HANDLE=Regulus RHO_SUBMIT=1 ./run.sh ecdlp-80 next
                                      # build and tune now, wait for 00:00 UTC, solve the new key, post it
 ./run.sh proof <handle> ecdlp-80     # once solved: the ecdlp.live submission signature
 ./run.sh -i                          # interactive menu for everything here and below
+./run.sh setup-env                   # walk through your settings and save them to .env
 ```
+
+**Settings in `.env`.** Your handle, whether to submit, the GPUs to use, where tables go and the
+GitHub token can live in `.env`, so you don't have to type them each time. `./run.sh setup-env`
+(or `s` in the menu) asks for each one and saves it; the menu also runs it the first time if
+there's no `.env`. You can instead copy `.env-template` to `.env` and edit it. `.env` is in
+`.gitignore` and saved with permissions 600; a variable given on the command line wins over it, e.g.
+`RHO_SUBMIT=verify ./run.sh ecdlp-52 next ram` for a rehearsal.
 
 - **Another key:** `./run.sh <curve> <pubkey>`. A bare `./run.sh <pubkey>` means ECCp-109. The
   public key can be written as `X Y`, `X,Y` (decimal or 0x hex), or SEC1 hex (`04XXYY`, or
@@ -117,7 +125,7 @@ The table on disk, and what to know about it:
   `.sessions` file next to it is needed too, so copy both.
 - **A table is tied to its curve, the program's step table and its DP rule.** A table built by an
   older version of `rho` is refused.
-- **To put tables elsewhere,** for example on a big volume: `RHO_TABLE=/workspace/ecdlp-96.bin`.
+- **To put tables elsewhere,** for example on a big volume: `RHO_TABLES_DIR=/workspace/tables` (all curves) or `RHO_TABLE=/workspace/ecdlp-96.bin` (one file).
 - **RAM:** the index takes 8 bytes per entry. A `next ram` table also keeps its entries in RAM,
   at 40 bytes per entry in all.
 - **Default size:** without a limit, a table may grow to what fits in 70% of RAM and, for a file,
@@ -126,6 +134,21 @@ The table on disk, and what to know about it:
   (`next ram`: for the time left until midnight).
 - **Trade-off:** solve work ≈ (n/2) / (entries × 2^dp) + walks × 2^dp, so a bigger table gives
   a faster solve. The solver prints this estimate as the table grows ("a solve now: ...").
+
+**Small curves solve on the CPU.** A table solve on ECDLP-36 or ECDLP-52 runs on CPU threads, one
+or a few walks each, instead of on the GPUs. Each walk then reaches its DP in milliseconds, where
+a GPU's ~10^6 walks each take a large share of a second.
+
+Measured on this repo's 32-thread machine:
+
+| Curve | GPU (RTX 3090) | CPU (32 threads) |
+|---|---|---|
+| ECDLP-36 | 184 ms | 0.5 ms |
+| ECDLP-52 | 100 ms | 9–14 ms |
+
+For ECDLP-64 the GPU is still faster here (0.27 s against 2.1 s). `RHO_CPU=1` or `RHO_CPU=0`
+forces the choice, and `RHO_ARGS="--cpu N"` sets the thread count. In the midnight modes the
+GPUs precompute until the key arrives and then the CPU solves.
 
 **Sharing tables through GitHub:** they are kept as release assets in the private repo
 `RegulusArms/curves-tables`, in parts of up to 1.9 GB (GitHub allows 2 GB per asset), each with
@@ -255,6 +278,7 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 | `RHO_ARGS="--index-gb N"` | RAM for the DP index (default: enough for 3× the expected DPs, at most 60% of RAM). See "Disk and RAM" below. |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
 | `RHO_TABLE=/path/file.bin` | where the saved precompute table is (default `tables/<curve>.bin`) |
+| `RHO_TABLES_DIR=/path` | folder for all saved tables (default `tables`) |
 | `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
 | `NVCC_PATH=/path/to/nvcc` | use this compiler |
 | `REMOTE_DIR=/path` | project location on the remote machine, for `pull` |

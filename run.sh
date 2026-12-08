@@ -14,6 +14,7 @@
 #   ./run.sh <curve> table test [N]          solve N random keys in a row with the table loaded once (default 10)
 #   ./run.sh <curve> table upload|download|remote   share saved tables via GitHub releases (tables.py)
 #   ./run.sh -i                              interactive menu for all of the above
+#   ./run.sh setup-env                       walk through the settings (handle, submit, GPUs, ...) and save .env
 #   ./run.sh list                            the curves, their sizes and today's keys
 #   ./run.sh setup                           detect GPUs, install the toolchain if needed, build, self-test
 #   ./run.sh bench [seconds]                 measure speed and the expected solve time
@@ -32,13 +33,30 @@
 # with RHO_SUBMIT=1 as well, it is signed and posted to ecdlp.live right away.
 # Before solving, walks per thread (--k) and blocks per SM (--bps) are auto-tuned (~1 min, cached in
 # .tune-cache). Skipped when RHO_ARGS sets --k/--bps/--blocks or RHO_TUNE=0; RHO_RETUNE=1 re-measures.
-# Saved tables live in tables/<curve>.bin (RHO_TABLE=/path/file.bin to put one elsewhere, e.g. a big volume).
+# Table solves on ecdlp-36/52 run on the CPU, which is faster there (RHO_CPU=0 or 1 to choose).
+# Saved tables live in tables/<curve>.bin (RHO_TABLES_DIR=/big/volume for another folder, RHO_TABLE=/path/file.bin for one file).
+# Settings (handle, submit, GPUs, ...) can be kept in .env (copy .env-template, or: ./run.sh setup-env);
+# a variable set on the command line wins over .env.
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# .env: KEY=value lines (optionally quoted; empty means unset); variables already set in the environment win
+load_env() {
+  [ -f .env ] || return 0
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    k=${BASH_REMATCH[2]} v=${BASH_REMATCH[3]}
+    if [[ "$v" =~ ^\'(.*)\'$ ]] || [[ "$v" =~ ^\"(.*)\"$ ]]; then v=${BASH_REMATCH[1]}; fi
+    [ -z "$v" ] || [ -n "${!k+x}" ] || export "$k=$v"   # empty: not set
+  done < .env
+}
+load_env
+
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,32p' "$0"; exit 1; }
+usage() { sed -n '2,33p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -228,7 +246,7 @@ proof() {
 # first drand round of the next UTC day and continue with its key. Sets the arguments to use.
 prepare_next() {
   local c=$1 tmp line
-  [ -n "${RHO_SUBMIT:-}" ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT=1 needs RHO_HANDLE=<name>"
+  [ "${RHO_SUBMIT:-0}" != 0 ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT=1 needs RHO_HANDLE=<name>"
   tmp=$(mktemp -d)
   python3 curves.py random "$c" > "$tmp/params.txt"
   CURVE=$c PARAMS=$tmp/params.txt
@@ -245,7 +263,16 @@ prepare_next() {
 
 # ---------------------------------------------------------------- precompute tables
 TAB_HDR=128 TAB_REC=32   # rho.cu: TabHeader, TabRec
-table_file() { echo "${RHO_TABLE:-tables/$1.bin}"; }
+table_file() { echo "${RHO_TABLE:-${RHO_TABLES_DIR:-tables}/$1.bin}"; }
+
+# Table solves on small curves run on the CPU (a few fast walks beat a GPU's million slow ones):
+# automatic up to 56-bit n (ecdlp-36, ecdlp-52); RHO_CPU=1 forces it, RHO_CPU=0 keeps the GPUs.
+cpu_args() {
+  CPU_ARGS=()
+  case " ${RHO_ARGS:-} " in *" --cpu "*) return ;; esac
+  local bits; bits=$(python3 -c "import curves,sys; print(curves.CURVES[sys.argv[1]]['n'].bit_length())" "$1")
+  if [ "${RHO_CPU:-}" = 1 ] || { [ -z "${RHO_CPU:-}" ] && [ "$bits" -le 56 ]; }; then CPU_ARGS=(--cpu 0); fi
+}
 
 # table_cmd <curve> build [max entries] | info | solve [pubkey|random]
 table_cmd() {
@@ -285,7 +312,8 @@ PY
       pick_solver; build; autotune --params "$PARAMS"
       echo "Working directory for this key: $RUNDIR"
       # shellcheck disable=SC2086
-      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$DPFILE" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+      cpu_args "$c"
+      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$DPFILE" "${CPU_ARGS[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
       if [ -f "$KEYFILE" ] && [ -n "${RHO_HANDLE:-}" ]; then echo; proof "$RHO_HANDLE"; fi
       ;;
     test)   # [N]: N random keys one after another, the table loaded once
@@ -295,7 +323,8 @@ PY
       PARAMS=$tmp/params.txt
       pick_solver; build; autotune --params "$PARAMS"
       # shellcheck disable=SC2086
-      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$tmp/dps.bin" --random-keys "$n" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 \
+      cpu_args "$c"
+      "$SOLVER" --params "$PARAMS" --table "$tp" --dpfile "$tmp/dps.bin" --random-keys "$n" "${CPU_ARGS[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 \
         | grep -vE '^\[|^Hit a table|^Collision|^Replay|^$' || true
       rm -rf "$tmp"
       ;;
@@ -320,7 +349,7 @@ PY
 # answer is signed (and posted with RHO_SUBMIT=1) the moment it is written.
 next_armed() {
   local c=$1 how=$2 tp dir pid st=0 tabargs
-  [ -n "${RHO_SUBMIT:-}" ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT=1 needs RHO_HANDLE=<name>"
+  [ "${RHO_SUBMIT:-0}" != 0 ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT needs RHO_HANDLE=<name>"
   tp=$(table_file "$c")
   if [ "$how" = table ]; then
     [ -f "$tp" ] || die "no table at $tp (build one with: ./run.sh $c table build, or use: ./run.sh $c next ram)"
@@ -335,10 +364,12 @@ next_armed() {
   # shellcheck disable=SC2086
   local hours; hours=$(python3 -c "import time; print(round(((-time.time()) % 86400) / 3600, 2))")
   [ "$how" = ram ] && tabargs+=(--table-hours "$hours")
+  cpu_args "$c"; tabargs+=("${CPU_ARGS[@]}")   # small curves: the GPUs precompute, the CPU solves
   "$SOLVER" --params "$PARAMS" "${tabargs[@]}" --precompute --wait-key "$dir/key.in" --dpfile "$dir/dps.bin" \
     "${TUNE_ARGS[@]}" ${RHO_ARGS:-} > >(tee -a "$dir/rho.log") 2>&1 &
   pid=$!
   local sub=(); [ "${RHO_SUBMIT:-0}" = 1 ] && sub=(--submit)
+  [ "${RHO_SUBMIT:-0}" = verify ] && sub=(--submit --verify-post)   # rehearsal: posts to /api/verify
   python3 curves.py arm "$c" --keyfile "$dir/key.in" --answer "$dir/dps.bin.key" --pid "$pid" \
     ${RHO_HANDLE:+--handle "$RHO_HANDLE"} "${sub[@]}" ${RHO_NEXT_ROUND:+--round "$RHO_NEXT_ROUND"} 2>&1 | tee -a "$dir/submission.log" || st=$?
   kill -INT "$pid" 2>/dev/null || true
@@ -354,8 +385,61 @@ next_armed() {
 }
 
 # ---------------------------------------------------------------- interactive menu
+# setup_env: walk through the settings and save them to .env (private: in .gitignore, mode 600)
+setup_env() {
+  local handle=${RHO_HANDLE-} submit=${RHO_SUBMIT:-0} curve=${RHO_CURVE:-ecdlp-96} gpus="" args=${RHO_ARGS-}
+  local tdir=${RHO_TABLES_DIR-} cpu=${RHO_CPU-} repo=${RHO_TABLES_REPO-} token=${GH_TOKEN-} a
+  echo "Settings, saved to .env (press Enter to keep the value in [brackets])."
+  while true; do
+    read -r -p "  ecdlp.live handle, the name solutions are posted as (1-15 letters, digits or _; - for none) [$handle]: " a || return 1
+    [ "$a" = - ] && { handle=""; break; }; [ -n "$a" ] && handle=$a
+    [ -z "$handle" ] || [[ "$handle" =~ ^[A-Za-z0-9_]{1,15}$ ]] && break
+    echo "  not a valid handle"
+  done
+  read -r -p "  submit solutions to ecdlp.live automatically? y = yes, n = only print them, v = rehearsal (checked, not recorded) [$submit]: " a || return 1
+  case "$a" in y|Y|yes|1) submit=1 ;; n|N|no|0) submit=0 ;; v|V|verify) submit=verify ;; esac
+  [ "$submit" != 0 ] && [ -z "$handle" ] && { echo "  submitting needs a handle: submit set to no"; submit=0; }
+  read -r -p "  default curve for the menu ($(echo $CURVE_IDS)) [$curve]: " a || return 1
+  if [ -n "$a" ]; then [[ "$CURVE_IDS" == *" ${a,,} "* ]] && curve=${a,,} || echo "  unknown curve, keeping $curve"; fi
+  [[ "$args" =~ --gpus\ ([0-9,]+) ]] && gpus=${BASH_REMATCH[1]}
+  read -r -p "  GPUs to use, e.g. 0,1 (- for all) [${gpus:-all}]: " a || return 1
+  [ "$a" = - ] && a=all
+  if [ -n "$a" ]; then
+    args=$(echo "$args" | sed -E 's/--gpus [0-9,]+ ?//; s/ +$//')
+    [ "$a" != all ] && args="--gpus $a${args:+ $args}"
+  fi
+  read -r -p "  other solver options (RHO_ARGS, e.g. --index-gb 200; - for none) [$args]: " a || return 1
+  [ "$a" = - ] && args="" || { [ -n "$a" ] && args=$a; }
+  read -r -p "  folder for saved tables (- for ./tables) [${tdir:-tables}]: " a || return 1
+  [ "$a" = - ] && tdir="" || { [ -n "$a" ] && tdir=$a; }
+  read -r -p "  table solves on the CPU: a = auto (ecdlp-36/52), 1 = always, 0 = never [${cpu:-a}]: " a || return 1
+  case "$a" in a|A|auto) cpu="" ;; 0|1) cpu=$a ;; esac
+  read -r -p "  GitHub repo for shared tables (- for the default RegulusArms/curves-tables) [${repo:-RegulusArms/curves-tables}]: " a || return 1
+  [ "$a" = - ] && repo="" || { [ -n "$a" ] && repo=$a; }
+  read -r -s -p "  GitHub token for table upload/download (Enter keeps the current one; - for none, then gh auth is used) [${token:+set}]: " a || return 1; echo
+  [ "$a" = - ] && token="" || { [ -n "$a" ] && token=$a; }
+  q() { printf "'%s'" "${1//\'/}"; }
+  umask 077
+  {
+    echo "# curves settings, written by ./run.sh setup-env (see .env-template). Private: not in git."
+    echo "RHO_HANDLE=$(q "$handle")"
+    echo "RHO_SUBMIT=$(q "$submit")"
+    echo "RHO_CURVE=$(q "$curve")"
+    echo "RHO_ARGS=$(q "$args")"
+    echo "RHO_TABLES_DIR=$(q "$tdir")"
+    echo "RHO_CPU=$(q "$cpu")"
+    echo "RHO_TABLES_REPO=$(q "$repo")"
+    echo "GH_TOKEN=$(q "$token")"
+  } > .env.tmp && mv .env.tmp .env
+  chmod 600 .env
+  echo "Saved to .env."
+  unset RHO_HANDLE RHO_SUBMIT RHO_CURVE RHO_ARGS RHO_TABLES_DIR RHO_CPU RHO_TABLES_REPO GH_TOKEN
+  load_env   # this session now uses the new settings
+}
+
 interactive() {
-  local curve=${RHO_CURVE:-ecdlp-96} handle=${RHO_HANDLE:-Regulus} submit=${RHO_SUBMIT:-0} ch key tp
+  if [ ! -f .env ]; then echo "No .env yet: let's set things up first."; setup_env || true; fi
+  local curve=${RHO_CURVE:-ecdlp-96} handle=${RHO_HANDLE-} submit=${RHO_SUBMIT:-0} ch key tp
   trap 'echo' INT   # Ctrl-C stops the task that is running, not the menu
   run() { RHO_HANDLE=$handle RHO_SUBMIT=$submit "$0" "$@" || true; echo; read -r -p "Press Enter for the menu " _ || true; }
   ask_key() {   # sets key: today | random | a public key
@@ -375,7 +459,7 @@ interactive() {
     if [ -f "$tp" ]; then
       echo " table:   $tp, $(( ($(stat -c %s "$tp") - TAB_HDR) / TAB_REC )) entries"
     else echo " table:   none saved ($tp)"; fi
-    echo " handle:  ${handle:-(not set: solutions are not signed)}   submit to ecdlp.live: $([ "$submit" = 1 ] && echo YES || echo no)"
+    echo " handle:  ${handle:-(not set: solutions are not signed)}   submit to ecdlp.live: $(case $submit in 1) echo YES ;; verify) echo "rehearsal (/api/verify)" ;; *) echo no ;; esac)"
     echo "----------------------------------------"
     echo "  1) choose the curve"
     echo "  2) solve a key now (today's, a random one, or one you paste)"
@@ -384,7 +468,8 @@ interactive() {
     echo "  5) solve a key with the saved table"
     echo "  6) table info"
     echo "  u) upload the saved table to GitHub   d) download a table from GitHub"
-    echo "  7) set the handle and whether to submit"
+    echo "  7) set the handle and whether to submit (this session only)"
+    echo "  s) settings: walk through everything and save it to .env"
     echo "  8) benchmark / re-tune this machine"
     echo "  9) list the curves and today's keys"
     echo "  q) quit"
@@ -423,6 +508,7 @@ interactive() {
          read -r -p "  submit solutions to ecdlp.live automatically? (y/n) [$([ "$submit" = 1 ] && echo y || echo n)]: " key || continue
          case "$key" in y|Y|yes) submit=1 ;; n|N|no) submit=0 ;; esac
          [ "$submit" = 1 ] && [ -z "$handle" ] && { echo "  submitting needs a handle"; submit=0; } ;;
+      s|S) setup_env && { curve=${RHO_CURVE:-$curve} handle=${RHO_HANDLE-} submit=${RHO_SUBMIT:-0}; } ;;
       8) echo "  1) benchmark (~15 s)   2) re-tune (~1 min)"; read -r -p "  > " ch || continue
          case "$ch" in 1) run bench ;; 2) run tune ;; esac ;;
       9) run list ;;
@@ -585,6 +671,9 @@ case "${1:-}" in
     ;;
   -i|--interactive|menu)
     interactive
+    ;;
+  setup-env|settings)
+    setup_env
     ;;
   *)
     if [ $# -ge 2 ] && [ "${2,,}" = table ] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then

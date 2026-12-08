@@ -207,6 +207,15 @@ RTX PRO 6000 Blackwell Workstation (sm_120, 188 SMs), same build: K=16 1.83·10^
 | 128 | 2.865·10^10 | 19.4 M | 8.5 days | 0.26 days | 8.8 days |
 | **256** | **3.213·10^10** | 38.8 M | 7.6 days | 0.47 days | **8.1 days** |
 
+One B300 SXM6 on the current build (Bernstein–Yang inversion), auto-tuner, 6 s per setting:
+
+| K | 16 | 24 | 32 | 48 | 64 | 128 | **256** |
+|---|---|---|---|---|---|---|---|
+| Iterations/s (·10^10) | 1.09 | 1.20 | 1.28 | 1.38 | 1.45 | 1.61 | **1.74** |
+
+That is +8% at K=256 and +12% at K=128 over the older build in the table above. Unlike the 5090, the B300 is
+fastest at large K: its HBM keeps up with the larger working set.
+
 The B300 gains much more from a large K than the 3090 does, since the shared inversion
 is a bigger share of its work. Command for this pod:
 
@@ -231,22 +240,25 @@ the detection delay is large, so a smaller K wins here even though it runs slowe
 
 | | 16 × RTX 5090, `--k 16` | 16 × B300, `--k 128` |
 |---|---|---|
-| Speed per GPU | 1.78·10^10 it/s (**measured**) | 1.43·10^10 it/s (**measured**, older build) |
-| Total speed | ~2.8·10^11 it/s | ~2.3·10^11 it/s |
-| Detection delay | ~0.7 h | ~6.3 h |
-| 25% chance of the key by | ~13 h | ~22 h |
-| 50% chance by | ~20 h | ~30 h |
-| Average | **~21 h** | **~32 h** |
-| 75% chance by | ~28 h | ~40 h |
-| 90% chance by | ~36 h | ~50 h |
-| 99% chance by | ~50 h | ~68 h |
-| GPU-hours (average) | ~340 | ~510 |
-| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$140–310** | at ~$9/h: **~$4,600** |
+| Speed per GPU | 1.78·10^10 it/s (**measured**) | 1.61·10^10 it/s (**measured** on one B300) |
+| Total speed | ~2.8·10^11 it/s | ~2.6·10^11 it/s |
+| Detection delay | ~0.7 h | ~5.6 h |
+| 25% chance of the key by | ~13 h | ~20 h |
+| 50% chance by | ~20 h | ~27 h |
+| Average | **~21 h** | **~28 h** |
+| 75% chance by | ~28 h | ~36 h |
+| 90% chance by | ~36 h | ~45 h |
+| 99% chance by | ~50 h | ~61 h |
+| GPU-hours (average) | ~340 | ~450 |
+| Cost (average) = GPU-hours × hourly price | at $11.71/h for all 16 ($0.73/GPU-h): **~$250** | at $10.71/GPU-h ($171.41/h for 16): **~$4,860** |
+| Cost by 50% / 90% / 99% chance | ~$234 / ~$420 / ~$585 | ~$4,630 / ~$7,630 / ~$10,390 |
 
 For 16 × 5090, `--k 32` (1.82·10^10 it/s, 1.4 h delay) averages ~21.5 h, nearly the same.
 
-For 16 × B300, K=128 beats K=256 (average ~34 h, with an 11 h delay) and K=64 (~34 h, slower
-GPUs).
+For 16 × B300, K=128 and K=64 tie on average (~28.3 h). K=128 is faster in the slow cases (by 90%: 45 h against
+46 h). K=256 averages ~31.5 h because of its 10 h delay, and K=32 ~30.5 h because it runs slower. The B300 figures
+assume 16 GPUs scale linearly from one, which the 16 × 5090 run confirmed for that card (2.92·10^11 it/s, 1.82·10^10
+per GPU at K=32).
 
 Caveats:
 - The 5090 speed is extrapolated from the RTX 3090 results above. On the 3090, K=64 is only

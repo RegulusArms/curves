@@ -58,7 +58,7 @@ either.
 
 ```bash
 ssh root@<IP> -p <PORT>
-git clone https://github.com/RegulusArms/curves.git /curves     # first time
+git clone https://github.com/RegulusArms/ECCp-109.git /curves     # first time
 cd /curves && git pull                                          # later, to update
 ```
 

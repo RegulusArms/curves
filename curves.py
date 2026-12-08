@@ -403,7 +403,8 @@ def arm(name, c, a):
         time.sleep(0.005)
     if mul(c, d, (c["gx"], c["gy"])) != Q:
         sys.exit(f"the solver's answer {d} does not match the key")
-    print(f"solved {time.time() - t0:.2f}s after the key was handed over ({time.strftime('%H:%M:%S', time.gmtime())} UTC)", flush=True)
+    dt = time.time() - t0
+    print(f"solved {f'{dt * 1000:.0f} ms' if dt < 1 else f'{dt:.2f} s'} after the key was handed over ({time.strftime('%H:%M:%S', time.gmtime())} UTC)", flush=True)
     if not a.handle:
         return
     msg, body = submission(name, c, d, rnd, a.handle)

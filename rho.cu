@@ -630,6 +630,15 @@ static u128 invm(u128 a, u128 m) {
     if (t < 0) t += (i128)m;
     return (u128)t;
 }
+// A duration for people: "850 ms" below a second, "2.35 s" up to two minutes, then minutes and hours
+static std::string dur(double s) {
+    char b[32];
+    if (s < 1) snprintf(b, sizeof b, "%.0f ms", s * 1000);
+    else if (s < 120) snprintf(b, sizeof b, "%.2f s", s);
+    else if (s < 7200) snprintf(b, sizeof b, "%.1f min", s / 60);
+    else snprintf(b, sizeof b, "%.1f h", s / 3600);
+    return b;
+}
 static int bitlen(u128 x) { int n = 0; while (x) { n++; x >>= 1; } return n; }
 
 static u128 parse_u128(const std::string &s) {
@@ -1348,7 +1357,7 @@ int main(int argc, char **argv) {
         std::thread th([&] { e1 = replay_rec(r1, m1, t1, rs1); });
         e2 = replay_rec(r2, m2, false, X.restart);
         th.join();
-        printf("Replay took %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        printf("Replay took %s\n", dur(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()).c_str());
         if (!e1.ok || !e2.ok) { fprintf(stderr, "warning: replay did not reproduce a DP\n"); return false; }
         u128 k;
         if (try_solve(C, e1, e2, k)) { answer = k; last_hit = t1 ? 1 : e1.b == 0 ? 2 : 0; return true; }
@@ -1421,7 +1430,7 @@ int main(int argc, char **argv) {
             tab_n = i;
             if (ftruncate(fileno(ftab), (off_t)(sizeof(TabHeader) + tab_n * sizeof(TabRec))) != 0) { fprintf(stderr, "cannot truncate %s\n", table_path.c_str()); return 1; }
             fseeko(ftab, 0, SEEK_END);
-            printf("Table loaded in %.0fs: %.4g entries\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (double)(tab_n - tab_dups));
+            printf("Table loaded in %s: %.4g entries\n", dur(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()).c_str(), (double)(tab_n - tab_dups));
         } else {
             if (!precompute) { fprintf(stderr, "no table at %s: build one with --precompute first\n", table_path.c_str()); return 1; }
             ftab = fopen(table_path.c_str(), "w+b");
@@ -1713,7 +1722,7 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> lk(mtx);
                 const bool ok = answer == C.k_known;
                 rk_done++; rk_times.push_back(dt); rk_tab += last_hit == 1;
-                printf("key %d/%d: %s in %.2fs (%s)\n", rk_done, random_keys, ok ? "solved" : "WRONG ANSWER", dt,
+                printf("key %d/%d: %s in %s (%s)\n", rk_done, random_keys, ok ? "solved" : "WRONG ANSWER", dur(dt).c_str(),
                        last_hit == 1 ? "table hit" : last_hit == 2 ? "hit a DP of an earlier test key" : "collision between its own walks");
                 fflush(stdout);
                 if (!ok) { fprintf(stderr, "wrong answer: got %s, expected %s\n", str(answer).c_str(), str(C.k_known).c_str()); return 1; }
@@ -1793,10 +1802,7 @@ int main(int argc, char **argv) {
                     const double w = table_work(have);
                     printf("[%8.0fs] %.3e it/s | table %.4g entries (%.1f%% of the target), %llu repeats skipped | a solve now: ~2^%.2f it, ~%s\n",
                            el, rate, have, 100.0 * have / tab_limit, (unsigned long long)dups, log2(w),
-                           (w / std::max(rate, 1.0) < 10 ? std::to_string((int)(w / std::max(rate, 1.0) * 10) / 10.0).substr(0, 3) + " s"
-                            : w / std::max(rate, 1.0) < 120 ? std::to_string((int)(w / std::max(rate, 1.0))) + " s"
-                            : w / std::max(rate, 1.0) < 7200 ? std::to_string((int)(w / std::max(rate, 1.0) / 60)) + " min"
-                            : std::to_string((int)(w / std::max(rate, 1.0) / 3600)) + " h").c_str());
+                           dur(w / std::max(rate, 1.0)).c_str());
                 } else {
                     u64 dps = 0; for (size_t di = 0; di < G_N; di++) dps += dev_dps[di];
                     printf("[%8.1fs since the key] %.3e it/s | %llu DPs\n",
@@ -1823,8 +1829,8 @@ int main(int argc, char **argv) {
         if (random_keys && rk_done == random_keys) {
             std::vector<double> v = rk_times; std::sort(v.begin(), v.end());
             double sum = 0; for (double x : v) sum += x;
-            printf("\n%d random keys, all correct: average %.2fs, median %.2fs, fastest %.2fs, slowest %.2fs; %d by table hits\n",
-                   rk_done, sum / rk_done, v[v.size() / 2], v.front(), v.back(), rk_tab);
+            printf("\n%d random keys, all correct: average %s, median %s, fastest %s, slowest %s; %d by table hits\n",
+                   rk_done, dur(sum / rk_done).c_str(), dur(v[v.size() / 2]).c_str(), dur(v.front()).c_str(), dur(v.back()).c_str(), rk_tab);
             return 0;
         }
     }
@@ -1840,7 +1846,7 @@ int main(int argc, char **argv) {
         printf("\nStopped.\n");
         return 130;
     }
-    if (tmode) printf("\nSolved %.2fs after the key%s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_key).count(),
+    if (tmode) printf("\nSolved %s after the key%s\n", dur(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_key).count()).c_str(),
                       precompute ? " arrived" : " was loaded");
 
     printf("\n*** SOLVED ***\nk = %s\n", str(answer).c_str());

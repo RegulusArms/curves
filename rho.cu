@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <cuda_runtime.h>
 
 typedef uint32_t u32;
@@ -722,23 +723,51 @@ static u128 hinv(const HF &F, u128 a) {
 struct FileRec { uint4 x; u64 session, start_gi, dp_gi; u32 walk, rc; };   // 48 bytes, x Montgomery
 struct DPHeader { char magic[8]; u128 curve[8]; u64 table_seed; u32 dp, pad; };
 
-struct DPIndex {   // open addressing: key = low 64 bits of x (never 0), value = record number
-    std::vector<u64> keys, vals;
-    size_t used = 0;
-    DPIndex() { keys.assign(1 << 20, 0); vals.assign(1 << 20, 0); }
+// Index of all DPs, for finding two with the same x. Compact open addressing: one 8-byte
+// slot per DP = 32-bit fingerprint (low word of x) | 32-bit id. Ids are handed out in
+// order and map to (source file, record number) through a short list of runs, so the
+// full record stays on disk. A fingerprint match is confirmed against the record's
+// 64-bit key on disk (the caller's "same" check), so false matches cost one read.
+// The table is sized once from a RAM budget; if it ever fills, it is rebuilt 1.5x larger
+// from the DP files (no old + new copy in memory at once).
+struct DPIndex {
+    u64 *slots = nullptr;
+    size_t n = 0, used = 0;
+    struct Run { u64 first_id, src_idx; };   // ids first_id.. map to src_idx.. (packed source | record)
+    std::vector<Run> runs;
+    u64 next_id = 1;                          // 0 marks an empty slot
+
     static u64 key(const uint4 &x) { u64 k = ((u64)x.y << 32) | x.x; return k ? k : 1; }
-    // returns record number of an existing entry with the same key, or -1 after inserting
-    long long insert(u64 k, u64 v) {
-        if ((used + 1) * 10 > keys.size() * 7) grow();
-        size_t mask = keys.size() - 1, i = (k * 0x9E3779B97F4A7C15ull) & mask;
-        while (keys[i]) { if (keys[i] == k) return (long long)vals[i]; i = (i + 1) & mask; }
-        keys[i] = k; vals[i] = v; used++;
-        return -1;
+    void alloc(size_t nslots) {
+        free(slots); n = std::max<size_t>(nslots, 1 << 16); used = 0;
+        slots = (u64 *)calloc(n, sizeof(u64));
+        if (!slots) { fprintf(stderr, "cannot allocate %.1f GB for the DP index; use a smaller --index-gb\n", n * 8 / 1e9); exit(1); }
     }
-    void grow() {
-        std::vector<u64> ok, ov; ok.swap(keys); ov.swap(vals);
-        keys.assign(ok.size() * 2, 0); vals.assign(ok.size() * 2, 0); used = 0;
-        for (size_t i = 0; i < ok.size(); i++) if (ok[i]) insert(ok[i], ov[i]);
+    size_t home(u64 k) const { return (size_t)(((u128)(k * 0x9E3779B97F4A7C15ull) * n) >> 64); }
+    u64 value(u64 id) const {   // id -> packed (source << SRC_SHIFT | record)
+        size_t lo = 0, hi = runs.size();
+        while (hi - lo > 1) { size_t mid = (lo + hi) / 2; if (runs[mid].first_id <= id) lo = mid; else hi = mid; }
+        return runs[lo].src_idx + (id - runs[lo].first_id);
+    }
+    void place(u64 k, u64 id) {
+        size_t i = home(k);
+        while (slots[i]) i = i + 1 == n ? 0 : i + 1;
+        slots[i] = ((u64)(u32)k << 32) | id; used++;
+    }
+    bool full() const { return (used + 1) * 100 > n * 92; }
+    // Returns the packed value of an existing DP with the same key, or -1 after inserting.
+    template <class Same> long long insert(u64 k, u64 v, Same same) {
+        size_t i = home(k);
+        const u32 fp = (u32)k;
+        while (slots[i]) {
+            if ((u32)(slots[i] >> 32) == fp) { u64 ov = value((u32)slots[i]); if (same(ov, k)) return (long long)ov; }
+            i = i + 1 == n ? 0 : i + 1;
+        }
+        if (next_id > 0xffffffffull) { fprintf(stderr, "more than 2^32 DPs: restart with a larger --dp\n"); exit(1); }
+        const u64 id = next_id++;
+        if (runs.empty() || runs.back().src_idx + (id - runs.back().first_id) != v) runs.push_back({id, v});
+        slots[i] = ((u64)fp << 32) | id; used++;
+        return -1;
     }
 };
 
@@ -813,9 +842,10 @@ int main(int argc, char **argv) {
     const char *params = nullptr, *dpfile = "dps.bin";
     std::string gpus;
     std::vector<std::string> imports;
+    std::string import_dir;
     int dp = 0, blocks = 0, bps = 2, threads = 256, verify_dps = 0, selftest = 0, K = 128;
     u64 table_seed = 0x109109109ull, session = 0;
-    double target_ms = 400, bench = 0;
+    double target_ms = 400, bench = 0, index_gb = 0;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
         auto next = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", s.c_str()); exit(1); } return argv[++i]; };
@@ -826,6 +856,7 @@ int main(int argc, char **argv) {
         else if (s == "--bps") bps = atoi(next());
         else if (s == "--gpus") gpus = next();
         else if (s == "--import") imports.push_back(next());
+        else if (s == "--import-dir") import_dir = next();
         else if (s == "--k") K = atoi(next());
         else if (s == "--table-seed") table_seed = strtoull(next(), 0, 0);
         else if (s == "--seed") session = strtoull(next(), 0, 0);
@@ -833,10 +864,13 @@ int main(int argc, char **argv) {
         else if (s == "--selftest") selftest = 1;
         else if (s == "--bench") bench = atof(next());
         else if (s == "--ms") target_ms = atof(next());
+        else if (s == "--index-gb") index_gb = atof(next());
         else {
             printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|24|32|48|64|128|256]\n"
-                   "          [--import OTHER_DPFILE]...  (DP files from other machines, re-read while running)\n"
+                   "          [--import OTHER_DPFILE]... [--import-dir DIR]  (DP files from other machines, re-read while running;\n"
+                   "          every *.bin in DIR is imported, including files that appear later)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
+                   "          [--index-gb GB]  (RAM for the DP index; default: enough for 3x the expected DPs, at most 60%% of RAM)\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
                    "'gx ...', 'gy ...', 'qx ...', 'qy ...' (decimal), optional 'k ...' for testing.\n", argv[0]);
             return 1;
@@ -926,6 +960,7 @@ int main(int argc, char **argv) {
     if (devs.empty()) { fprintf(stderr, "no CUDA GPUs found\n"); return 1; }
 
     std::vector<int> devblocks(devs.size());
+    double expected_dps = 0;
     u64 all_walks = 0;
     for (size_t di = 0; di < devs.size(); di++) {
         int d = devs[di];
@@ -941,8 +976,9 @@ int main(int argc, char **argv) {
         const double exp_it = sqrt(3.14159265358979 * (double)C.n / 4.0);
         if (!dp) dp = std::max(8, std::min(32, (int)floor(log2(0.05 * exp_it / (double)all_walks))));
         const double ndps = exp_it / pow(2.0, dp);
-        printf("DP bits: %d -> ~%.3g distinguished points expected (~%.1f GB on disk, ~%.1f GB RAM)\n",
-               dp, ndps, ndps * 48 / 1e9, ndps * 16 / 0.7 / 1e9 * 1.5);
+        expected_dps = ndps;
+        printf("DP bits: %d -> ~%.3g distinguished points expected (~%.1f GB on disk, ~%.1f GB at 2.4x = 99%% of runs)\n",
+               dp, ndps, ndps * 48 / 1e9, ndps * 2.42 * 48 / 1e9);
     }
     X.dpmask = dp == 32 ? 0xffffffffu : ((1u << dp) - 1);
 
@@ -1004,6 +1040,15 @@ int main(int argc, char **argv) {
     u128 cv[8] = {C.p, C.a, C.b, C.n, C.gx, C.gy, C.qx, C.qy};
     memcpy(hdr.curve, cv, sizeof(cv)); hdr.table_seed = table_seed;
     DPIndex index;
+    {   // one allocation, sized for 3x the expected DPs (99.8% of runs), capped at 60% of RAM
+        const double ram = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE);
+        const double want = 3.0 * expected_dps / 0.85 * 8;
+        const double bytes = bench ? 0 : index_gb > 0 ? index_gb * 1e9 : std::min(want, 0.6 * ram);
+        index.alloc((size_t)(bytes / 8));
+        if (!bench)
+            printf("DP index: %.1f GB of RAM, room for %.3g DPs (%.1fx the expected count) before it is rebuilt larger\n",
+                   index.n * 8 / 1e9, index.n * 0.92, index.n * 0.92 / expected_dps);
+    }
     u64 nrec = 0;
     FILE *fdp = nullptr;
     struct Pend { u64 old; FileRec r; u32 mask; };   // existing index value, new record and its DP mask
@@ -1020,20 +1065,43 @@ int main(int argc, char **argv) {
     double imported_work = 0;
     const u64 SRC_SHIFT = 40;
 
+    // pread leaves the stdio position alone, so this is safe while a file is being read in order
+    auto src_fd = [&](u64 src) { return src ? fileno(imps[src - 1].f) : fileno(fdp); };
     auto read_rec = [&](u64 v) {
         FileRec r;
         u64 src = v >> SRC_SHIFT, i = v & ((1ull << SRC_SHIFT) - 1);
-        if (src) {
-            Import &im = imps[src - 1];
-            long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
-            if (fseeko(im.f, off, SEEK_SET) != 0 || fread(&r, sizeof r, 1, im.f) != 1) { fprintf(stderr, "cannot read DP %llu of %s\n", (unsigned long long)i, im.path.c_str()); exit(1); }
-            return r;
-        }
-        fflush(fdp);
         long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
-        if (fseeko(fdp, off, SEEK_SET) != 0 || fread(&r, sizeof r, 1, fdp) != 1) { fprintf(stderr, "cannot read DP %llu\n", (unsigned long long)i); exit(1); }
-        fseeko(fdp, 0, SEEK_END);
+        if (pread(src_fd(src), &r, sizeof r, off) != (ssize_t)sizeof r) {
+            fprintf(stderr, "cannot read DP %llu of %s\n", (unsigned long long)i, src ? imps[src - 1].path.c_str() : dpfile); exit(1);
+        }
         return r;
+    };
+    auto same_key = [&](u64 v, u64 k) { return DPIndex::key(read_rec(v).x) == k; };
+    // Rebuild the index 1.5x larger (or to the budget) by re-reading every stored DP from its file
+    auto rebuild_index = [&](size_t nslots) {
+        auto t0 = std::chrono::steady_clock::now();
+        printf("DP index: %zu of %zu slots used, rebuilding with %zu slots (%.1f GB)...\n", index.used, index.n, nslots, nslots * 8 / 1e9);
+        fflush(stdout);
+        index.alloc(nslots);
+        std::vector<FileRec> buf(1 << 16);
+        for (size_t ri = 0; ri < index.runs.size(); ri++) {
+            const u64 first = index.runs[ri].first_id;
+            const u64 last = ri + 1 < index.runs.size() ? index.runs[ri + 1].first_id : index.next_id;
+            const u64 sv = index.runs[ri].src_idx, src = sv >> SRC_SHIFT, i0 = sv & ((1ull << SRC_SHIFT) - 1);
+            for (u64 id = first; id < last;) {
+                const u64 cnt = std::min<u64>(buf.size(), last - id);
+                const long long off = (long long)sizeof(DPHeader) + (long long)(i0 + (id - first)) * sizeof(FileRec);
+                if (pread(src_fd(src), buf.data(), cnt * sizeof(FileRec), off) != (ssize_t)(cnt * sizeof(FileRec))) { fprintf(stderr, "cannot re-read DPs for the index\n"); exit(1); }
+                for (u64 j = 0; j < cnt; j++) index.place(DPIndex::key(buf[j].x), id + j);
+                id += cnt;
+            }
+        }
+        printf("DP index rebuilt in %.0fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fflush(stdout);
+    };
+    auto index_insert = [&](u64 k, u64 v) -> long long {
+        if (index.full()) rebuild_index(index.n + index.n / 2);
+        return index.insert(k, v, same_key);
     };
     auto maskof = [](int bits) -> u32 { return bits >= 32 ? 0xffffffffu : ((1u << bits) - 1); };
     auto src_mask = [&](u64 v) -> u32 { u64 src = v >> SRC_SHIFT; return src ? maskof(imps[src - 1].dp) : X.dpmask; };
@@ -1067,7 +1135,7 @@ int main(int argc, char **argv) {
             }
             FileRec r;
             while (fread(&r, sizeof r, 1, fdp) == 1) {
-                long long old = index.insert(DPIndex::key(r.x), nrec);
+                long long old = index_insert(DPIndex::key(r.x), nrec);
                 if (old >= 0) pending.push_back({(u64)old, r, X.dpmask});
                 nrec++;
             }
@@ -1086,6 +1154,22 @@ int main(int argc, char **argv) {
     }
     // Pull in records appended to the import files since the last call (caller holds mtx or is single-threaded).
     auto poll_imports = [&]() {
+        // New *.bin files in --import-dir (e.g. a pull from another cluster started after this run)
+        if (!import_dir.empty()) {
+            if (DIR *dd = opendir(import_dir.c_str())) {
+                while (struct dirent *de = readdir(dd)) {
+                    std::string nm = de->d_name;
+                    if (nm.size() < 5 || nm.compare(nm.size() - 4, 4, ".bin") != 0) continue;
+                    std::string pth = import_dir + "/" + nm;
+                    bool have = false;
+                    for (auto &im : imps) if (im.path == pth) { have = true; break; }
+                    if (have) continue;
+                    Import im; im.path = pth; imps.push_back(im);
+                    printf("Watching new import file %s\n", pth.c_str()); fflush(stdout);
+                }
+                closedir(dd);
+            }
+        }
         for (size_t s_i = 0; s_i < imps.size() && !solved; s_i++) {
             Import &im = imps[s_i];
             if (im.bad) continue;
@@ -1103,6 +1187,9 @@ int main(int argc, char **argv) {
                     im.bad = true; continue;
                 }
                 im.dp = h.dp ? (int)h.dp : dp;
+                if (im.dp != dp)
+                    fprintf(stderr, "warning: %s uses --dp %d, this run uses %d: collisions between the two are found only about half the time\n",
+                            im.path.c_str(), im.dp, dp);
             }
             u64 avail = ((u64)stt.st_size - sizeof(DPHeader)) / sizeof(FileRec);
             if (avail <= im.nrec) continue;
@@ -1110,7 +1197,7 @@ int main(int argc, char **argv) {
             u64 got = 0;
             FileRec r;
             while (im.nrec < avail && fread(&r, sizeof r, 1, im.f) == 1) {
-                long long old = index.insert(DPIndex::key(r.x), ((u64)(s_i + 1) << SRC_SHIFT) | im.nrec);
+                long long old = index_insert(DPIndex::key(r.x), ((u64)(s_i + 1) << SRC_SHIFT) | im.nrec);
                 if (old >= 0) pending.push_back({(u64)old, r, maskof(im.dp)});
                 im.nrec++; got++;
             }
@@ -1204,7 +1291,7 @@ int main(int argc, char **argv) {
                         if (++verified == verify_dps) printf("Verified %d DPs by CPU replay\n", verified);
                     }
                     if (bench) continue;
-                    long long old = index.insert(DPIndex::key(frec[i].x), nrec + i);
+                    long long old = index_insert(DPIndex::key(frec[i].x), nrec + i);
                     if (old >= 0) pending.push_back({(u64)old, frec[i], X.dpmask});
                 }
                 if (!bench) nrec += cnt;
@@ -1245,7 +1332,7 @@ int main(int argc, char **argv) {
                        (expected + (double)total_walks * pow(2.0, dp)) / std::max(rate, 1.0));
                 return 0;
             }
-            if (!bench && !imps.empty() && std::chrono::duration<double>(now - tlast_imp).count() > 30) {
+            if (!bench && (!imps.empty() || !import_dir.empty()) && std::chrono::duration<double>(now - tlast_imp).count() > 30) {
                 tlast_imp = now;
                 std::lock_guard<std::mutex> lk(mtx);
                 poll_imports();

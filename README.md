@@ -98,12 +98,19 @@ Every 30 seconds it:
 - checks whether the pod has found the key. If it has, the pull saves the key locally,
   prints it and stops.
 
-If your own solver is running, it reads the imported files every 30 seconds and looks for
-collisions across all machines. Your machine then finds the key itself, even when the
-colliding DPs came from two different machines.
+If your own solver is running, it reads `imports/` every 30 seconds and looks for
+collisions across all machines. That includes files from pulls started after the solver.
+Your machine then finds the key itself, even when the colliding DPs came from two different
+clusters. Each cluster checks only its own DPs, so this local solver is the only place where
+a collision *between* clusters is found: keep it running while you pull from several.
 
-Set `PULL_EVERY=60` (seconds) for a slower pull. With several pods, run one pull per pod;
-each gets its own file.
+**Several clusters:** run one pull per cluster, each in its own terminal. Each gets its own
+file, named by address and port. If a pull finds a different run at an address it has used
+before, for example a new pod behind the same IP and port, it starts a new file instead of
+mixing the two. All clusters must use the same `--dp`; the solver warns if an imported file
+does not.
+
+Set `PULL_EVERY=60` (seconds) for a slower pull.
 
 The pull also serves as a **backup**: stopping a RunPod pod wipes its container disk, but
 the DPs already on your machine still count.
@@ -134,6 +141,7 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 | `RHO_ARGS="--k 16\|24\|32\|48\|64\|128\|256"` | walks per GPU thread. `run.sh` picks it by auto-tuning (below); `./rho` alone defaults to 128. Fewer walks cut the wait between the collision and its detection. |
 | *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16, 24, 32, 48, 64, 128 and 256, then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
 | `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
+| `RHO_ARGS="--index-gb N"` | RAM for the DP index (default: enough for 3× the expected DPs, at most 60% of RAM). See "Disk and RAM" below. |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
 | `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
 | `NVCC_PATH=/path/to/nvcc` | use this compiler |
@@ -145,6 +153,22 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 ./rho --params runs/<qx>/params.txt --bench 30 --dp 16 --verify-dps 300
 ```
 It must end with `Verified 300 DPs by CPU replay`.
+
+## Disk and RAM
+
+Every DP is kept on disk as a 48-byte record, in `dps.bin` and in the files under `imports/`.
+The total depends only on the total work and the dp, not on how many machines did the work:
+
+| dp | Disk at the expected work | Disk at 2.42× (99% of runs) | RAM for the index (default) |
+|---|---|---|---|
+| 24 | ~60 GB | ~146 GB | ~36 GB |
+| 25 | ~30 GB | ~73 GB | ~18 GB |
+| 26 | ~15 GB | ~37 GB | ~9 GB |
+
+RAM holds only an index of 8 bytes per DP. It is allocated once at startup, sized for 3× the
+expected number of DPs (99.8% of runs) and capped at 60% of RAM. If it fills anyway, it is
+rebuilt 1.5× larger by re-reading the DP files, without holding two copies in memory.
+The machine that merges the other machines' DPs needs this disk and RAM for the whole run's DPs.
 
 ## Benchmarks: RTX 3090
 

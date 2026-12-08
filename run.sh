@@ -254,10 +254,31 @@ case "${1:-}" in
     name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -d '\n' | tr -c 'A-Za-z0-9._-' '_')
     # vast.ai-style proxies put many machines behind one host, told apart by port: name by host-port
     # (a file from before this, named by host only, keeps being used)
-    port=$(printf '%s' "$SSH_CMD" | grep -oE '(^| )-p *[0-9]+' | grep -oE '[0-9]+' | head -1)
+    port=$(printf '%s' "$SSH_CMD" | grep -oE '(^| )-p *[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
     [ -n "$port" ] && [ ! -f "$RUNDIR/imports/$name.bin" ] && name=$name-$port
     dest="$RUNDIR/imports/$name.bin"
     mkdir -p "$RUNDIR/imports"
+    # Continue an existing file only if it holds the same remote run (same header and first
+    # record). Another pod at the same address, or a run restarted from scratch, gets a new file.
+    if [ -s "$dest" ]; then
+      rhead=$($SSH_CMD "head -c $((HDR_SIZE + REC_SIZE)) '$remote' 2>/dev/null | od -An -v -tx1" 2>/dev/null | tr -d ' \n') || rhead=
+      if [ -z "$rhead" ]; then
+        echo "warning: could not read $remote to check which local file it belongs to; continuing $dest"
+      else
+        match=""
+        for f in "$dest" "$RUNDIR/imports/$name"-*.bin; do
+          [ -s "$f" ] || continue
+          lhead=$(head -c $((HDR_SIZE + REC_SIZE)) "$f" | od -An -v -tx1 | tr -d ' \n')
+          # same run if the local copy is a prefix of the remote file (the remote only grows)
+          if [ "${rhead#"$lhead"}" != "$rhead" ]; then match=$f; break; fi
+        done
+        if [ -n "$match" ]; then dest=$match
+        else
+          dest="$RUNDIR/imports/$name-$(date +%Y%m%d-%H%M%S).bin"
+          echo "The remote run is not in any existing file for this address; pulling into $dest"
+        fi
+      fi
+    fi
     echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-30}s (Ctrl-C to stop)"
     while true; do
       have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
@@ -308,21 +329,23 @@ case "${1:-}" in
     fi
     # Progress pulled from other machines: import it, and use the same DP rule so
     # walks on different machines catch each other's collisions.
-    IMPORT_ARGS=() DP_ARGS=()
+    # The solver watches imports/ the whole run, so a pull started later is picked up too.
+    mkdir -p "$RUNDIR/imports"
+    IMPORT_ARGS=(--import-dir "$RUNDIR/imports") DP_ARGS=()
     shopt -s nullglob
     imps=("$RUNDIR"/imports/*.bin)
+    pulled=("$RUNDIR"/imports/remote-*.bin)
     shopt -u nullglob
     if [ ${#imps[@]} -gt 0 ]; then
       want=""
-      for f in "${imps[@]}"; do
-        IMPORT_ARGS+=(--import "$f")
+      for f in "${pulled[@]}" "${imps[@]}"; do   # other machines' dp first, then set-aside local files
         [ -z "$want" ] && [ "$(head -c 7 "$f")" = "ECRHO03" ] && want=$(header_dp "$f")
       done
       if [ -n "$want" ]; then
         have=$( [ -f "$DPFILE" ] && header_dp "$DPFILE" || true )
         if [ -n "$have" ] && [ "$have" != "$want" ]; then
           keep="$RUNDIR/imports/local-dp$have-$(date +%Y%m%d-%H%M%S).bin"
-          mv "$DPFILE" "$keep"; IMPORT_ARGS+=(--import "$keep")
+          mv "$DPFILE" "$keep"
           echo "Local progress used --dp $have, the other machine uses $want: kept it as $keep and starting fresh with --dp $want"
         fi
         DP_ARGS=(--dp "$want")

@@ -31,6 +31,7 @@
 #include <sstream>
 #include <cstddef>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <cuda_runtime.h>
 
 typedef uint32_t u32;
@@ -563,7 +564,8 @@ struct Ctx {
 struct Replayed { bool ok; u128 a, b, x, y; };   // x, y in normal form
 
 // Re-run one walk segment exactly as the GPU did, now tracking a and b.
-static Replayed replay(const Ctx &X, const FileRec &r) {
+// dpmask: the DP criterion the record was produced with (from its file's header)
+static Replayed replay(const Ctx &X, const FileRec &r, u32 dpmask) {
     const Curve &C = X.C; const HF &F = X.F;
     Replayed out{false, 0, 0, 0, 0};
     u32 sa[4], sb[4]; uint4 n4 = to4(C.n); u32 n[4] = {n4.x, n4.y, n4.z, n4.w};
@@ -590,7 +592,7 @@ static Replayed replay(const Ctx &X, const FileRec &r) {
         a = addm(a, c, C.n);
         if (y3 & 1) { y3 = F.p - y3; a = subm(0, a, C.n); b = subm(0, b, C.n); }
         t = 0; esc = false;
-        if (((u32)(x3 >> 32) & X.dpmask) == 0) {
+        if (((u32)(x3 >> 32) & dpmask) == 0) {
             if (gi != r.dp_gi || x3 != from4(r.x)) return out;   // diverged from the GPU
             out.ok = true; out.a = a; out.b = b;
             out.x = hmul(F, x3, 1); out.y = hmul(F, y3, 1);
@@ -624,6 +626,7 @@ static void launch_walk(int blocks, int threads, uint4 *X, uint4 *Y, u64 *CX, u3
 int main(int argc, char **argv) {
     const char *params = nullptr, *dpfile = "dps.bin";
     std::string gpus;
+    std::vector<std::string> imports;
     int dp = 0, blocks = 0, threads = 256, verify_dps = 0, selftest = 0, K = 64;
     u64 table_seed = 0x109109109ull, session = 0;
     double target_ms = 400, bench = 0;
@@ -635,6 +638,7 @@ int main(int argc, char **argv) {
         else if (s == "--dpfile") dpfile = next();
         else if (s == "--blocks") blocks = atoi(next());
         else if (s == "--gpus") gpus = next();
+        else if (s == "--import") imports.push_back(next());
         else if (s == "--k") K = atoi(next());
         else if (s == "--table-seed") table_seed = strtoull(next(), 0, 0);
         else if (s == "--seed") session = strtoull(next(), 0, 0);
@@ -644,6 +648,7 @@ int main(int argc, char **argv) {
         else if (s == "--ms") target_ms = atof(next());
         else {
             printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU] [--gpus 0,1,..] [--k 16|32|64]\n"
+                   "          [--import OTHER_DPFILE]...  (DP files from other machines, re-read while running)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
                    "'gx ...', 'gy ...', 'qx ...', 'qy ...' (decimal), optional 'k ...' for testing.\n", argv[0]);
@@ -651,6 +656,21 @@ int main(int argc, char **argv) {
         }
     }
     if (dp < 0 || dp > 32) { fprintf(stderr, "--dp must be 1..32 (0 = automatic)\n"); return 1; }
+    // A run being resumed keeps the DP rule its file was started with: replay needs it,
+    // and walks with different rules miss each other's collisions.
+    if (!bench) {
+        if (FILE *f = fopen(dpfile, "rb")) {
+            DPHeader h;
+            if (fread(&h, sizeof h, 1, f) == 1 && memcmp(h.magic, "ECRHO03", 8) == 0 && h.dp) {
+                if (dp && dp != (int)h.dp) {
+                    fprintf(stderr, "%s was started with --dp %u; resume it with the same value (or use a new --dpfile)\n", dpfile, h.dp);
+                    return 1;
+                }
+                dp = (int)h.dp;
+            }
+            fclose(f);
+        }
+    }
     if (K != 16 && K != 32 && K != 64) { fprintf(stderr, "--k must be 16, 32 or 64\n"); return 1; }
 
     Ctx X;
@@ -785,29 +805,48 @@ int main(int argc, char **argv) {
     DPIndex index;
     u64 nrec = 0;
     FILE *fdp = nullptr;
-    std::vector<std::pair<u64, FileRec>> pending;   // (old record number, new record) with equal x keys
+    struct Pend { u64 old; FileRec r; u32 mask; };   // existing index value, new record and its DP mask
+    std::vector<Pend> pending;
     u128 answer = 0;
     std::atomic<bool> solved(false), stop(false);
     std::mutex mtx;   // guards index, nrec, fdp, pending, answer, verified
 
-    auto read_rec = [&](u64 i) {
+    // DP files from other machines (same curve and table): read-only, followed as they grow.
+    // Index values: low 40 bits = record number, high bits = source (0 = own file, i+1 = import i).
+    struct Import { std::string path; FILE *f = nullptr; u64 nrec = 0; int dp = 0; bool bad = false; };
+    std::vector<Import> imps;
+    for (auto &pth : imports) { Import im; im.path = pth; imps.push_back(im); }
+    double imported_work = 0;
+    const u64 SRC_SHIFT = 40;
+
+    auto read_rec = [&](u64 v) {
         FileRec r;
+        u64 src = v >> SRC_SHIFT, i = v & ((1ull << SRC_SHIFT) - 1);
+        if (src) {
+            Import &im = imps[src - 1];
+            long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
+            if (fseeko(im.f, off, SEEK_SET) != 0 || fread(&r, sizeof r, 1, im.f) != 1) { fprintf(stderr, "cannot read DP %llu of %s\n", (unsigned long long)i, im.path.c_str()); exit(1); }
+            return r;
+        }
         fflush(fdp);
         long long off = (long long)sizeof(DPHeader) + (long long)i * sizeof(FileRec);
         if (fseeko(fdp, off, SEEK_SET) != 0 || fread(&r, sizeof r, 1, fdp) != 1) { fprintf(stderr, "cannot read DP %llu\n", (unsigned long long)i); exit(1); }
         fseeko(fdp, 0, SEEK_END);
         return r;
     };
+    auto maskof = [](int bits) -> u32 { return bits >= 32 ? 0xffffffffu : ((1u << bits) - 1); };
+    auto src_mask = [&](u64 v) -> u32 { u64 src = v >> SRC_SHIFT; return src ? maskof(imps[src - 1].dp) : X.dpmask; };
     // Replay both segments in parallel and solve; returns true when k is found.
-    auto resolve = [&](const FileRec &r1, const FileRec &r2) -> bool {
+    auto resolve = [&](const FileRec &r1, u32 m1, const FileRec &r2, u32 m2) -> bool {
         if (memcmp(&r1.x, &r2.x, 16) != 0) return false;   // only the low 64 bits matched
+        if (r1.session == r2.session && r1.walk == r2.walk && r1.rc == r2.rc) return false;   // same DP seen twice
         double len = (double)(r1.dp_gi - r1.start_gi) + (double)(r2.dp_gi - r2.start_gi);
         printf("\nCollision! Replaying both walks on the CPU (%.3g iterations total)...\n", len);
         fflush(stdout);
         auto t0 = std::chrono::steady_clock::now();
         Replayed e1, e2;
-        std::thread th([&] { e1 = replay(X, r1); });
-        e2 = replay(X, r2);
+        std::thread th([&] { e1 = replay(X, r1, m1); });
+        e2 = replay(X, r2, m2);
         th.join();
         printf("Replay took %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (!e1.ok || !e2.ok) { fprintf(stderr, "warning: replay did not reproduce a DP\n"); return false; }
@@ -828,14 +867,14 @@ int main(int argc, char **argv) {
             FileRec r;
             while (fread(&r, sizeof r, 1, fdp) == 1) {
                 long long old = index.insert(DPIndex::key(r.x), nrec);
-                if (old >= 0) pending.push_back({(u64)old, r});
+                if (old >= 0) pending.push_back({(u64)old, r, X.dpmask});
                 nrec++;
             }
             long long want = (long long)sizeof(DPHeader) + (long long)nrec * sizeof(FileRec);
             if (ftruncate(fileno(fdp), want) != 0) { fprintf(stderr, "cannot truncate %s\n", dpfile); return 1; }
             fseeko(fdp, 0, SEEK_END);
             printf("Resumed %llu distinguished points from %s\n", (unsigned long long)nrec, dpfile);
-            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.first), pr.second)) solved = true;
+            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
             pending.clear();
         } else {
             fdp = fopen(dpfile, "w+b");
@@ -844,6 +883,44 @@ int main(int argc, char **argv) {
             fwrite(&hdr, sizeof hdr, 1, fdp); fflush(fdp);
         }
     }
+    // Pull in records appended to the import files since the last call (caller holds mtx or is single-threaded).
+    auto poll_imports = [&]() {
+        for (size_t s_i = 0; s_i < imps.size() && !solved; s_i++) {
+            Import &im = imps[s_i];
+            if (im.bad) continue;
+            if (!im.f) {
+                im.f = fopen(im.path.c_str(), "rb");
+                if (!im.f) continue;   // not fetched yet
+            }
+            struct stat stt;
+            if (fstat(fileno(im.f), &stt) != 0 || stt.st_size < (off_t)sizeof(DPHeader)) continue;
+            if (im.nrec == 0 && !im.dp) {
+                DPHeader h;
+                fseeko(im.f, 0, SEEK_SET);
+                if (fread(&h, sizeof h, 1, im.f) != 1 || memcmp(&h, &hdr, offsetof(DPHeader, dp)) != 0) {
+                    fprintf(stderr, "warning: %s is for a different curve, table seed or version - ignoring it\n", im.path.c_str());
+                    im.bad = true; continue;
+                }
+                im.dp = h.dp ? (int)h.dp : dp;
+            }
+            u64 avail = ((u64)stt.st_size - sizeof(DPHeader)) / sizeof(FileRec);
+            if (avail <= im.nrec) continue;
+            fseeko(im.f, (long long)sizeof(DPHeader) + (long long)im.nrec * sizeof(FileRec), SEEK_SET);
+            u64 got = 0;
+            FileRec r;
+            while (im.nrec < avail && fread(&r, sizeof r, 1, im.f) == 1) {
+                long long old = index.insert(DPIndex::key(r.x), ((u64)(s_i + 1) << SRC_SHIFT) | im.nrec);
+                if (old >= 0) pending.push_back({(u64)old, r, maskof(im.dp)});
+                im.nrec++; got++;
+            }
+            imported_work += (double)got * pow(2.0, im.dp);
+            if (got) { printf("Imported %llu new DPs from %s (%llu total)\n", (unsigned long long)got, im.path.c_str(), (unsigned long long)im.nrec); fflush(stdout); }
+            for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
+            pending.clear();
+        }
+    };
+    if (!bench) poll_imports();
+
     const u64 loaded = nrec;
     const double expected = sqrt(3.14159265358979 * (double)C.n / 4.0);   // negation map: sqrt(pi*n/4)
 
@@ -914,17 +991,17 @@ int main(int argc, char **argv) {
                 if (!bench) { fwrite(frec.data(), sizeof(FileRec), cnt, fdp); fflush(fdp); }
                 for (u32 i = 0; i < cnt; i++) {
                     if (verified < verify_dps) {
-                        Replayed e = replay(X, frec[i]);
+                        Replayed e = replay(X, frec[i], X.dpmask);
                         Pt Xp = e.ok ? padd(C, pmul(C, e.a, G), pmul(C, e.b, Q)) : Pt{0, 0, true};
                         if (!e.ok || Xp.inf || Xp.x != e.x || Xp.y != e.y) { fprintf(stderr, "DP VERIFY FAILED (GPU %d)\n", d); exit(1); }
                         if (++verified == verify_dps) printf("Verified %d DPs by CPU replay\n", verified);
                     }
                     if (bench) continue;
                     long long old = index.insert(DPIndex::key(frec[i].x), nrec + i);
-                    if (old >= 0) pending.push_back({(u64)old, frec[i]});
+                    if (old >= 0) pending.push_back({(u64)old, frec[i], X.dpmask});
                 }
                 if (!bench) nrec += cnt;
-                for (auto &pr : pending) if (!solved && resolve(read_rec(pr.first), pr.second)) solved = true;
+                for (auto &pr : pending) if (!solved && resolve(read_rec(pr.old), src_mask(pr.old), pr.r, pr.mask)) solved = true;
                 pending.clear();
             }
             if (ms < target_ms * 0.5 && iters < (1 << 20)) iters *= 2;
@@ -938,7 +1015,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         std::vector<std::thread> threads_v;
         for (size_t di = 0; di < G_N; di++) threads_v.emplace_back(worker, di);
-        auto tlast = std::chrono::steady_clock::now();
+        auto tlast = std::chrono::steady_clock::now(), tlast_imp = tlast;
         while (!solved) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             auto now = std::chrono::steady_clock::now();
@@ -955,12 +1032,18 @@ int main(int argc, char **argv) {
                 printf("expected time for this curve: %.1f days\n", expected / rate / 86400.0);
                 return 0;
             }
+            if (!bench && !imps.empty() && std::chrono::duration<double>(now - tlast_imp).count() > 30) {
+                tlast_imp = now;
+                std::lock_guard<std::mutex> lk(mtx);
+                poll_imports();
+            }
             if (!bench && std::chrono::duration<double>(now - tlast).count() > 5) {
                 tlast = now;
                 u64 steps = 0, dps = 0;
                 for (size_t di = 0; di < G_N; di++) { steps += dev_steps[di]; dps += dev_dps[di]; }
                 double rate = steps / el;
                 double total = steps + (double)loaded * pow(2.0, dp);
+                { std::lock_guard<std::mutex> lk(mtx); total += imported_work; }
                 u64 stored; { std::lock_guard<std::mutex> lk(mtx); stored = nrec; }
                 printf("[%8.0fs] %.3e it/s | 2^%.2f it | %llu DPs (%llu stored) | %.4f%% of expected | ETA(expected) %.1f days\n",
                        el, rate, log2(std::max(total, 1.0)), (unsigned long long)dps, (unsigned long long)stored, 100.0 * total / expected,

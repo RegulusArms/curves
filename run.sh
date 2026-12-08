@@ -7,6 +7,9 @@
 #   ./run.sh bench [seconds]                 measure speed and the expected solve time
 #   ./run.sh sign "message" [pubkey]         sign once that key is found
 #   ./run.sh verify "message" R S [pubkey]   check a signature (needs only the public key)
+#   ./run.sh pull "ssh -p PORT root@HOST" [pubkey]   keep fetching another machine's progress (run on
+#                                            the collecting machine, in its own terminal; REMOTE_DIR
+#                                            = folder of this project there, default /workspace/curves)
 # <pubkey> forms:  X Y  |  X,Y  (decimal or 0x hex)  |  SEC1 hex 04XXYY / 02XX / 03XX
 # Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
@@ -14,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,12p' "$0"; exit 1; }
+usage() { sed -n '2,15p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -172,6 +175,9 @@ setup_key() {
 
 command -v python3 >/dev/null || die "python3 is required"
 
+HDR_SIZE=160 REC_SIZE=48   # DP file layout (rho.cu: DPHeader, FileRec)
+header_dp() { od -An -t u4 -j 152 -N 4 "$1" 2>/dev/null | tr -d ' '; }
+
 case "${1:-}" in
   -h|--help|help) usage ;;
   setup)
@@ -182,6 +188,30 @@ case "${1:-}" in
     build
     # shellcheck disable=SC2086
     ./rho --bench "${2:-15}" ${RHO_ARGS:-} | grep -E "^GPU|DP bits|bench|expected time"
+    ;;
+  pull)
+    [ $# -ge 2 ] || usage
+    SSH_CMD=$2; shift 2; setup_key "$@"
+    REMOTE_DIR=${REMOTE_DIR:-/workspace/curves}
+    remote="$REMOTE_DIR/$DPFILE"
+    name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -c 'A-Za-z0-9._-' '_')
+    dest="$RUNDIR/imports/$name.bin"
+    mkdir -p "$RUNDIR/imports"
+    echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-300}s (Ctrl-C to stop)"
+    while true; do
+      have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
+      if size=$($SSH_CMD "stat -c %s '$remote'" 2>/dev/null) && [ "$size" -ge $HDR_SIZE ] 2>/dev/null; then
+        whole=$(( HDR_SIZE + (size - HDR_SIZE) / REC_SIZE * REC_SIZE ))   # never take a half-written record
+        if [ "$whole" -gt "$have" ]; then
+          $SSH_CMD "tail -c +$((have + 1)) '$remote' | head -c $((whole - have))" >> "$dest" \
+            && echo "$(date +%H:%M:%S) $(( ($(stat -c %s "$dest") - HDR_SIZE) / REC_SIZE )) DPs from remote" \
+            || echo "$(date +%H:%M:%S) transfer interrupted, will continue"
+        fi
+      else
+        echo "$(date +%H:%M:%S) could not reach $remote yet"
+      fi
+      sleep "${PULL_EVERY:-300}"
+    done
     ;;
   sign)
     [ $# -ge 2 ] || usage
@@ -205,8 +235,31 @@ case "${1:-}" in
     if [ -f "$DPFILE" ] && [ "$(head -c 7 "$DPFILE")" != "ECRHO03" ]; then
       mv "$DPFILE" "$DPFILE.old-version"; echo "Set aside old-format progress file ($DPFILE.old-version)"
     fi
+    # Progress pulled from other machines: import it, and use the same DP rule so
+    # walks on different machines catch each other's collisions.
+    IMPORT_ARGS=() DP_ARGS=()
+    shopt -s nullglob
+    imps=("$RUNDIR"/imports/*.bin)
+    shopt -u nullglob
+    if [ ${#imps[@]} -gt 0 ]; then
+      want=""
+      for f in "${imps[@]}"; do
+        IMPORT_ARGS+=(--import "$f")
+        [ -z "$want" ] && [ "$(head -c 7 "$f")" = "ECRHO03" ] && want=$(header_dp "$f")
+      done
+      if [ -n "$want" ]; then
+        have=$( [ -f "$DPFILE" ] && header_dp "$DPFILE" || true )
+        if [ -n "$have" ] && [ "$have" != "$want" ]; then
+          keep="$RUNDIR/imports/local-dp$have-$(date +%Y%m%d-%H%M%S).bin"
+          mv "$DPFILE" "$keep"; IMPORT_ARGS+=(--import "$keep")
+          echo "Local progress used --dp $have, the other machine uses $want: kept it as $keep and starting fresh with --dp $want"
+        fi
+        DP_ARGS=(--dp "$want")
+        echo "Importing ${#imps[@]} file(s) from other machines (DP bits $want)"
+      fi
+    fi
     echo "Working directory for this key: $RUNDIR"
     # shellcheck disable=SC2086
-    ./rho --params "$PARAMS" --dpfile "$DPFILE" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+    ./rho --params "$PARAMS" --dpfile "$DPFILE" "${DP_ARGS[@]}" "${IMPORT_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
     ;;
 esac

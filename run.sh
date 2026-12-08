@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# Pollard rho on the ECCp-109 curve, on every NVIDIA GPU in the machine.
+# Pollard rho for the ecdlp.live challenge curves (ECDLP-36 ... ECCp-131), on every NVIDIA GPU here.
 # Safe to Ctrl-C and re-run: progress is kept per key under runs/.
-#   ./run.sh                                 solve the original Certicom ECCp-109 challenge key
-#   ./run.sh <pubkey>                        solve for any public key on the ECCp-109 curve
+#   ./run.sh <curve>                         solve today's target key for that curve (changes 00:00 UTC)
+#   ./run.sh <curve> <pubkey>                solve for any public key on that curve
+#   ./run.sh <pubkey>                        same, on ECCp-109
+#   ./run.sh <curve> random                  solve a randomly chosen key (practice; the answer is checked)
+#   ./run.sh <curve> next                    build and tune now, wait for 00:00 UTC, then solve the new key
+#   ./run.sh list                            the curves, their sizes and today's keys
 #   ./run.sh setup                           detect GPUs, install the toolchain if needed, build, self-test
 #   ./run.sh bench [seconds]                 measure speed and the expected solve time
 #   ./run.sh tune                            re-measure the best --k / --bps for this machine
-#   ./run.sh sign "message" [pubkey]         sign once that key is found
-#   ./run.sh verify "message" R S [pubkey]   check a signature (needs only the public key)
-#   ./run.sh pull "ssh -p PORT root@HOST" [pubkey]   keep fetching another machine's progress (run on
-#                                            the collecting machine, in its own terminal; finds the
-#                                            project at /ECCp-109, /workspace/ECCp-109 or ~/ECCp-109 there,
+#   ./run.sh proof HANDLE [<curve>] [pubkey] the ecdlp.live submission signature, once solved
+#   ./run.sh sign "message" [<curve>] [pubkey]        ECDSA-sign any message once the key is found
+#   ./run.sh verify "message" R S [<curve>] [pubkey]  check such a signature (needs only the public key)
+#   ./run.sh pull "ssh -p PORT root@HOST" [<curve>] [pubkey]   keep fetching another machine's progress
+#                                            (run on the collecting machine, in its own terminal; finds the
+#                                            project at /curves, /workspace/curves or ~/curves there,
 #                                            or set REMOTE_DIR=/path)
+# <curve>: ecdlp-36 ecdlp-52 ecdlp-64 ecdlp-80 ecdlp-96 eccp-109 secp112r1 curve125 eccp-131
 # <pubkey> forms:  X Y  |  X,Y  (decimal or 0x hex)  |  SEC1 hex 04XXYY / 02XX / 03XX
-# Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh
+# Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh eccp-109
+# RHO_HANDLE=name prints the ecdlp.live submission as soon as the key is found;
+# with RHO_SUBMIT=1 as well, it is signed and posted to ecdlp.live right away.
 # Before solving, walks per thread (--k) and blocks per SM (--bps) are auto-tuned (~1 min, cached in
 # .tune-cache). Skipped when RHO_ARGS sets --k/--bps/--blocks or RHO_TUNE=0; RHO_RETUNE=1 re-measures.
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
@@ -21,7 +29,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ENV_NAME=${RHO_CONDA_ENV:-eccp109}
-usage() { sed -n '2,15p' "$0"; exit 1; }
+usage() { sed -n '2,23p' "$0"; exit 1; }
 log() { echo "[setup] $*" >&2; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -153,28 +161,77 @@ build() {
 }
 
 # ---------------------------------------------------------------- keys
-# Writes runs/<qx>/params.txt for the given pubkey (or the challenge key) and sets RUNDIR.
+CURVE_IDS=" ecdlp-36 ecdlp-52 ecdlp-64 ecdlp-80 ecdlp-96 eccp-109 secp112r1 curve125 eccp-131 "
+# setup_key [<curve>] [pubkey...]: writes runs/<qx>/params.txt (plus curve and, for a daily target,
+# round) and sets RUNDIR, PARAMS, DPFILE, KEYFILE, CURVE. With no pubkey: today's target.
 setup_key() {
-  local tmp; tmp=$(mktemp)
-  if [ $# -eq 0 ]; then
-    python3 ecdsa.py params 44646769697405861057630861884284 522968098895785888047540374779097 > "$tmp"
-  elif ! python3 ecdsa.py params "$@" > "$tmp"; then
+  CURVE=eccp-109
+  if [ $# -gt 0 ] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then CURVE=${1,,}; shift; fi
+  local tmp rnd="" qx; tmp=$(mktemp)
+  if [ "${1:-}" = random ]; then
+    python3 curves.py random "$CURVE" > "$tmp"
+    echo "Random $CURVE key (practice run; the answer is checked at the end, there is no ecdlp.live round)"
+  elif [ $# -eq 0 ]; then
+    local today; today=$(python3 curves.py today "$CURVE") || { rm -f "$tmp"; die "could not get today's $CURVE key"; }
+    rnd=${today%% *}
+    python3 curves.py params "$CURVE" "${today#* }" > "$tmp"
+    echo "Today's $CURVE target (drand round $rnd): ${today#* }"
+  elif ! python3 curves.py params "$CURVE" "$@" > "$tmp"; then
     rm -f "$tmp"; exit 1
   fi
-  local qx; qx=$(awk '$1=="qx"{print $2}' "$tmp")
+  qx=$(awk '$1=="qx"{print $2}' "$tmp")
   RUNDIR=runs/$qx
   mkdir -p "$RUNDIR"
   mv "$tmp" "$RUNDIR/params.txt"
+  echo "$CURVE" > "$RUNDIR/curve"
+  rnd=${rnd:-${KEY_ROUND:-}}
+  [ -n "$rnd" ] && echo "$rnd" > "$RUNDIR/round"
   PARAMS=$RUNDIR/params.txt
   DPFILE=$RUNDIR/dps.bin
   KEYFILE=$DPFILE.key
-  # progress from the earlier single-key run.sh (challenge key only)
-  if [ $# -eq 0 ] && [ -f eccp109.bin ] && [ ! -f "$DPFILE" ]; then
-    mv eccp109.bin "$DPFILE"
-    [ -f eccp109.bin.key ] && mv eccp109.bin.key "$KEYFILE"
-    [ -f eccp109.log ] && mv eccp109.log "$RUNDIR/rho.log"
-    echo "Moved earlier progress into $RUNDIR"
+}
+
+# The solver for this curve's field size: rho handles p up to 110 bits.
+pick_solver() {
+  local pbits; pbits=$(python3 -c "import sys; print(int(open(sys.argv[1]).read().split('p ',1)[1].split()[0]).bit_length())" "$PARAMS")
+  if [ "$pbits" -le 110 ]; then SOLVER=./rho
+  else die "$CURVE has a $pbits-bit prime; the solver for primes over 110 bits (secp112r1, curve125, eccp-131) is not built yet"; fi
+}
+
+# ecdlp.live submission for a solved key: needs the drand round the key belongs to
+proof() {
+  local handle=$1 rnd
+  [ -f "$KEYFILE" ] || die "no private key found yet for this public key"
+  if [ -f "$RUNDIR/round" ]; then rnd=$(cat "$RUNDIR/round")
+  else
+    rnd=$(python3 curves.py round "$CURVE" "$(awk '$1=="qx"{x=$2} $1=="qy"{y=$2} END{print x","y}' "$PARAMS")") \
+      || die "this key is not one of the last 7 days' $CURVE targets, so there is no ecdlp.live round to sign for"
+    echo "$rnd" > "$RUNDIR/round"
   fi
+  if [ "${RHO_SUBMIT:-0}" = 1 ]; then
+    python3 curves.py submit "$CURVE" --key "$KEYFILE" --handle "$handle" --round "$rnd" | tee -a "$RUNDIR/submission.log"
+  else
+    python3 curves.py proof "$CURVE" --key "$KEYFILE" --handle "$handle" --round "$rnd"
+  fi
+}
+
+# ./run.sh <curve> next: build and tune for the curve now (on a random key), then wait for the
+# first drand round of the next UTC day and continue with its key. Sets the arguments to use.
+prepare_next() {
+  local c=$1 tmp line
+  [ -n "${RHO_SUBMIT:-}" ] && [ -z "${RHO_HANDLE:-}" ] && die "RHO_SUBMIT=1 needs RHO_HANDLE=<name>"
+  tmp=$(mktemp -d)
+  python3 curves.py random "$c" > "$tmp/params.txt"
+  CURVE=$c PARAMS=$tmp/params.txt
+  pick_solver
+  build
+  autotune --params "$PARAMS"   # cached per curve: the real run below reuses it
+  rm -rf "$tmp"
+  echo "Ready for $c. Waiting for the next 00:00 UTC key${RHO_HANDLE:+ (will $([ "${RHO_SUBMIT:-0}" = 1 ] && echo submit || echo print the proof) as $RHO_HANDLE)}..."
+  line=$(python3 curves.py next "$c" ${RHO_NEXT_ROUND:+--round "$RHO_NEXT_ROUND"}) || die "could not get the new key"
+  KEY_ROUND=${line%% *}
+  NEXT_ARGS=("$c" "${line#* }")
+  echo "$(date -u +%H:%M:%S) UTC: new $c key (round $KEY_ROUND): ${line#* }"
 }
 
 command -v python3 >/dev/null || die "python3 is required"
@@ -188,10 +245,13 @@ autotune() {
   TUNE_ARGS=()
   case " ${RHO_ARGS:-} " in *" --k "*|*" --bps "*|*" --blocks "*) return ;; esac
   [ "${RHO_TUNE:-1}" = 0 ] && return
+  # Small curves (under ~2^44 expected work) finish before a minute of tuning would: few walks, no tuning
+  if [ -n "${PARAMS:-}" ] && [ "$(awk '$1=="n"{print length($2)}' "$PARAMS")" -lt 27 ]; then TUNE_ARGS=(--k 16); return; fi
   local secs=${RHO_TUNE_SECS:-6} gpus key hit
   [ "$secs" -ge 5 ] 2>/dev/null || secs=5   # the solver skips the first 2 s as warm-up
   gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader | sort | uniq -c | xargs)
-  key="$(cut -d'|' -f2 .build-config)|$gpus|$(echo "$*" | sed -E 's/--params [^ ]+ ?//')|${RHO_ARGS:-}"   # same curve for every key
+  # per build, GPU set, curve (the best K depends on how long the search is) and dp; any key on the curve
+  key="$(cut -d'|' -f2 .build-config)|$gpus|${CURVE:-eccp-109}|$(echo "$*" | sed -E 's/--params [^ ]+ ?//')|${RHO_ARGS:-}"
   if [ -z "${RHO_RETUNE:-}" ] && [ -f "$TUNE_CACHE" ]; then
     hit=$(awk -F'\t' -v k="$key" '$1 == k { v = $2 } END { print v }' "$TUNE_CACHE")
     if [ -n "$hit" ]; then
@@ -231,7 +291,7 @@ case "${1:-}" in
   -h|--help|help) usage ;;
   setup)
     build
-    echo "Ready. Start with ./run.sh or ./run.sh <pubkey>"
+    echo "Ready. Start with ./run.sh <curve>   (./run.sh list shows the curves)"
     ;;
   bench)
     build
@@ -247,8 +307,8 @@ case "${1:-}" in
     [ $# -ge 2 ] || usage
     SSH_CMD=$2; shift 2; setup_key "$@"
     if [ -z "${REMOTE_DIR:-}" ]; then   # find the project on the other machine
-      REMOTE_DIR=$($SSH_CMD 'for d in /ECCp-109 /workspace/ECCp-109 "$HOME/ECCp-109" /root/ECCp-109 /curves /workspace/curves "$HOME/curves" /root/curves; do [ -f "$d/run.sh" ] && { echo "$d"; break; }; done' 2>/dev/null | tail -1)
-      [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /ECCp-109, /workspace/ECCp-109, ~/ECCp-109 and the old curves paths); set REMOTE_DIR=/path"
+      REMOTE_DIR=$($SSH_CMD 'for d in /curves /workspace/curves "$HOME/curves" /root/curves /ECCp-109 /workspace/ECCp-109 "$HOME/ECCp-109" /root/ECCp-109; do [ -f "$d/run.sh" ] && { echo "$d"; break; }; done' 2>/dev/null | tail -1)
+      [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /curves, /workspace/curves, ~/curves and the old ECCp-109 paths); set REMOTE_DIR=/path"
     fi
     remote="$REMOTE_DIR/$DPFILE"
     name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -d '\n' | tr -c 'A-Za-z0-9._-' '_')
@@ -305,6 +365,15 @@ case "${1:-}" in
       sleep "${PULL_EVERY:-30}"
     done
     ;;
+  list)
+    python3 curves.py list
+    for c in $CURVE_IDS; do printf '%-10s today: %s\n' "$c" "$(python3 curves.py today "$c" 2>/dev/null || echo '(drand unreachable)')"; done
+    ;;
+  proof)
+    [ $# -ge 2 ] || usage
+    HANDLE=$2; shift 2; setup_key "$@"
+    proof "$HANDLE"
+    ;;
   sign)
     [ $# -ge 2 ] || usage
     MSG=$2; shift 2; setup_key "$@"
@@ -317,11 +386,17 @@ case "${1:-}" in
     python3 ecdsa.py verify --params "$PARAMS" -m "$MSG" --r "$R" --s "$S"
     ;;
   *)
+    if [ $# -ge 2 ] && [ "${2,,}" = next ] && [[ "$CURVE_IDS" == *" ${1,,} "* ]]; then
+      prepare_next "${1,,}"
+      set -- "${NEXT_ARGS[@]}"
+    fi
     setup_key "$@"
     if [ -f "$KEYFILE" ]; then
       echo "Already solved: k = $(cat "$KEYFILE")"
+      [ -n "${RHO_HANDLE:-}" ] && proof "$RHO_HANDLE"
       exit 0
     fi
+    pick_solver
     build
     # progress files from older program versions can't be resumed; keep them aside
     if [ -f "$DPFILE" ] && [ "$(head -c 7 "$DPFILE")" != "ECRHO03" ]; then
@@ -359,6 +434,7 @@ case "${1:-}" in
     fi
     autotune --params "$PARAMS" "${DP_ARGS[@]}"
     # shellcheck disable=SC2086
-    ./rho --params "$PARAMS" --dpfile "$DPFILE" "${DP_ARGS[@]}" "${IMPORT_ARGS[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+    "$SOLVER" --params "$PARAMS" --dpfile "$DPFILE" "${DP_ARGS[@]}" "${IMPORT_ARGS[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+    if [ -f "$KEYFILE" ] && [ -n "${RHO_HANDLE:-}" ]; then echo; proof "$RHO_HANDLE"; fi
     ;;
 esac

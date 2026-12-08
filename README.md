@@ -1,12 +1,30 @@
-# ECCp-109 Pollard rho on NVIDIA GPUs
+# curves: Pollard rho for the ecdlp.live challenge curves on NVIDIA GPUs
 
-Recovers the private key k from a public key Q = k·G on the Certicom ECCp-109 curve. It uses
-parallel Pollard rho with distinguished points and the negation map, the same method used
-to solve the original challenge in 2002. Once the key is found, `run.sh sign` proves it by
-signing a message of your choice with ECDSA.
+Recovers the private key k from a public key Q = k·G on the [ecdlp.live](https://ecdlp.live)
+challenge curves. It uses parallel Pollard rho with distinguished points and the negation map, the
+same method used to solve the Certicom ECCp-109 challenge in 2002. Once a key is found,
+`run.sh proof` makes the site's submission signature.
 
-Expected work: √(πn/4) ≈ 2^54.2 ≈ 2.1·10^16 iterations. Rho is random, so the real run can
-be shorter or longer:
+ecdlp.live derives a new target key for every curve each day at 00:00 UTC from the drand
+randomness (RFC 9380 hash-to-curve). `curves.py` does the same derivation locally, so a run
+can start the moment the day's randomness is out.
+
+| Curve | Prime | Expected work (point additions) | Supported |
+|---|---|---|---|
+| `ecdlp-36` | 36 bits | 2^17.8 | yes |
+| `ecdlp-52` | 52 bits | 2^25.8 | yes |
+| `ecdlp-64` | 64 bits | 2^31.8 | yes |
+| `ecdlp-80` | 80 bits | 2^39.8 | yes |
+| `ecdlp-96` | 96 bits | 2^47.8 | yes |
+| `eccp-109` | 109 bits | 2^54.2 ≈ 2.1·10^16 | yes |
+| `secp112r1` | 112 bits | 2^55.7 | not yet (needs the >110-bit solver) |
+| `curve125` | 125 bits | 2^61.3 | not yet |
+| `eccp-131` | 131 bits | 2^64.9 | not yet |
+
+The curve parameters come from the site's source (`crates/ecdlp-core`);
+`python3 curves.py check` re-verifies them.
+
+Rho is random, so a real run can be shorter or longer than the expected work:
 
 | Chance of having the key | After this fraction of the expected work |
 |---|---|
@@ -19,21 +37,42 @@ be shorter or longer:
 ## Quick start (any Linux machine with an NVIDIA GPU)
 
 ```bash
-./run.sh setup                                  # detect GPUs, get a CUDA compiler, build, self-test
-./run.sh bench                                  # speed and expected solve time
-./run.sh 0208ef779156071f71cf7939b6ff12         # solve a public key (Ctrl-C and re-run to resume)
-./run.sh sign "any message" 0208ef779156071f71cf7939b6ff12     # once solved
-./run.sh verify "any message" R S 0208ef779156071f71cf7939b6ff12
+./run.sh setup                       # detect GPUs, get a CUDA compiler, build, self-test
+./run.sh list                        # the curves and today's target keys
+./run.sh bench                       # speed and expected solve time
+./run.sh ecdlp-80                    # solve today's ecdlp-80 key (Ctrl-C and re-run to resume)
+./run.sh ecdlp-64 random             # practice: solve a random key and check the answer
+RHO_HANDLE=RegulusArms RHO_SUBMIT=1 ./run.sh ecdlp-80 next
+                                     # build and tune now, wait for 00:00 UTC, solve the new key, post it
+./run.sh proof <handle> ecdlp-80     # once solved: the ecdlp.live submission signature
 ```
 
-The public key can be written as `X Y`, `X,Y` (decimal or 0x hex), or SEC1 hex (`04XXYY`,
-or compressed `02XX`/`03XX`). Running `./run.sh` with no key solves the original challenge
-key.
+- **Another key:** `./run.sh <curve> <pubkey>`. A bare `./run.sh <pubkey>` means ECCp-109. The
+  public key can be written as `X Y`, `X,Y` (decimal or 0x hex), or SEC1 hex (`04XXYY`, or
+  compressed `02XX`/`03XX`).
+- **Proof right away:** with `RHO_HANDLE=<handle>`, the submission is printed the moment the
+  key is found.
+- **Starting at midnight:** `./run.sh <curve> next` builds and tunes first (on a random key of
+  that curve), then waits for the first drand round of the next UTC day, derives the new key
+  and starts solving at once. Start it any time before 00:00 UTC, inside `tmux`.
+- **Posting automatically:** with `RHO_HANDLE=<handle> RHO_SUBMIT=1`, the result is signed and
+  posted to `https://ecdlp.live/api/submissions` as soon as the key is found. The site's answer
+  is saved in `runs/<qx>/submission.log`. Curve125 and ECCp-131 answers come back as "pending
+  validation" (checked offline by the site).
+- **Submitting by hand:** `proof` prints the signature and two `curl` commands, one to check it with
+  the site's `/api/verify` (nothing is recorded) and one to submit it. It never sends anything
+  itself. The signed message is `ecdlp.live|v1|<curve>|<round>|<handle>`. The handle is 1-15
+  letters, digits or `_`.
+- **Any message:** `./run.sh sign "message" [<curve>] [pubkey]` and `./run.sh verify "message"
+  R S [<curve>] [pubkey]` make and check a plain ECDSA signature. `verify` needs only the public
+  key, so anyone can check it.
 
 Progress for each key is kept under `runs/<qx>/`:
 
 | File | Contents |
 |---|---|
+| `params.txt` | the curve and the public key |
+| `curve`, `round` | the curve name and, for a daily target, its drand round |
 | `dps.bin` | distinguished points (DPs) |
 | `rho.log` | log |
 | `imports/` | DP files from other machines |
@@ -53,18 +92,18 @@ Progress for each key is kept under `runs/<qx>/`:
   `pull` cannot use it.
 
 ### 2. Get the project onto the pod
-The project lives at `/ECCp-109` on the pod. `/workspace/ECCp-109` also works; `pull` finds
-either.
+The project lives at `/curves` on the pod. `/workspace/curves` also works; `pull` finds
+either, and still finds the old `/ECCp-109` locations.
 
 ```bash
 ssh root@<IP> -p <PORT>
-git clone https://github.com/RegulusArms/ECCp-109.git /ECCp-109     # first time
-cd /ECCp-109 && git pull                                          # later, to update
+git clone https://github.com/RegulusArms/curves.git /curves     # first time
+cd /curves && git pull                                        # later, to update
 ```
 
 If the repository is private, the pod needs access: use a GitHub token or a deploy key.
 Without git, copy the files from your own machine instead:
-`scp -P <PORT> Makefile run.sh rho.cu ecdsa.py root@<IP>:/ECCp-109/`
+`scp -P <PORT> Makefile run.sh rho.cu curves.py ecdsa.py root@<IP>:/curves/`
 
 ### 3. Start the solver on the pod
 Run it inside `tmux`, so it keeps going when your SSH session closes:
@@ -72,29 +111,33 @@ Run it inside `tmux`, so it keeps going when your SSH session closes:
 ```bash
 ssh root@<IP> -p <PORT>
 apt-get install -y tmux >/dev/null 2>&1; tmux new -s rho        # reattach later: tmux attach -t rho
-cd /ECCp-109
+cd /curves
 ./run.sh bench 15                                               # optional: check speed
-RHO_ARGS="--dp 25" ./run.sh 0208ef779156071f71cf7939b6ff12
+RHO_ARGS="--dp 25" ./run.sh eccp-109
 ```
 
 Detach from tmux with `Ctrl-B` then `D`. The solver prints its speed, the DP count and the
 ETA every 5 seconds.
 
+**The target changes at 00:00 UTC.** `./run.sh <curve>` with no key always means *today's*
+key. To keep working on a key after midnight, or on several machines that must agree, pass
+the key itself: `./run.sh eccp-109 0208ef779156071f71cf7939b6ff12`.
+
 **Every machine working on the same key must use the same `--dp`.** Two walks that meet are
-only detected if both use the same DP rule. This project uses `--dp 25`. On your own machine
-run.sh copies the dp from the files in `imports/` automatically. A resumed run keeps the dp
-of its existing `dps.bin`.
+only detected if both use the same DP rule. This project uses `--dp 25` for ECCp-109. On your
+own machine run.sh copies the dp from the files in `imports/` automatically. A resumed run keeps
+the dp of its existing `dps.bin`.
 
 ### 4. Copy the pod's progress to your own machine
 Run this on your machine, in its own terminal, and leave it running:
 
 ```bash
-./run.sh pull "ssh -p <PORT> root@<IP>" 0208ef779156071f71cf7939b6ff12
+./run.sh pull "ssh -p <PORT> root@<IP>" eccp-109 <pubkey>
 ```
 
 Every 30 seconds it:
-- appends the pod's new DPs to `runs/<qx>/imports/remote-<IP>.bin`. Only whole records are
-  copied, and an interrupted copy resumes;
+- appends the pod's new DPs to `runs/<qx>/imports/remote-<IP>-<PORT>.bin`. Only whole records
+  are copied, and an interrupted copy resumes;
 - checks whether the pod has found the key. If it has, the pull saves the key locally,
   prints it and stops.
 
@@ -116,9 +159,10 @@ The pull also serves as a **backup**: stopping a RunPod pod wipes its container 
 the DPs already on your machine still count.
 
 ### 5. Updating the program on a running pod
-1. Run `git pull` in `/ECCp-109` on the pod.
+1. Run `git pull` in `/curves` on the pod.
 2. Ctrl-C the solver.
-3. Re-run the same command. It rebuilds and resumes from `dps.bin`.
+3. Re-run the same command, with the key itself if midnight UTC has passed. It rebuilds and
+   resumes from `dps.bin`.
 
 New builds stay compatible with old DP files whenever the walk is unchanged. If it ever
 changes, the program refuses the old file instead of mixing them.
@@ -126,20 +170,13 @@ changes, the program refuses the old file instead of mixing them.
 Each restart discards the walks that have not reached a DP yet, about walks × 2^dp
 iterations. That is a few hours of GPU time on a big GPU, so avoid frequent restarts.
 
-### 6. Prove the solve
-```bash
-./run.sh sign "solved by me, 2026-12-07" 0208ef779156071f71cf7939b6ff12   # prints R and S
-./run.sh verify "solved by me, 2026-12-07" <R> <S> 0208ef779156071f71cf7939b6ff12
-```
-`verify` needs only the public key, so anyone can check the signature.
-
 ## Options
 
 | Setting | Effect |
 |---|---|
 | `RHO_ARGS="--dp N"` | DP bits (0 = automatic). Must match across machines. |
 | `RHO_ARGS="--k 16\|24\|32\|48\|64\|128\|256"` | walks per GPU thread. `run.sh` picks it by auto-tuning (below); `./rho` alone defaults to 128. Fewer walks cut the wait between the collision and its detection. |
-| *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16, 24, 32, 48, 64, 128 and 256, then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
+| *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16, 24, 32, 48, 64, 128 and 256, then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build, curve and dp in `.tune-cache`, so running the same curve again (any key) reuses it. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
 | `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
 | `RHO_ARGS="--index-gb N"` | RAM for the DP index (default: enough for 3× the expected DPs, at most 60% of RAM). See "Disk and RAM" below. |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
@@ -174,7 +211,7 @@ The machine that merges the other machines' DPs needs this disk and RAM for the 
 
 Setup:
 - RTX 3090 (sm_86, 82 SMs, 24 GB), driver 615.71, CUDA 13.
-- Target key `0208ef779156071f71cf7939b6ff12`, short `--bench` runs (7-15 s).
+- ECCp-109, target key `0208ef779156071f71cf7939b6ff12`, short `--bench` runs (7-15 s).
 - Rates vary ~5% run to run with GPU temperature; figures below are typical steady state.
 - One iteration is one point addition. With the negation map each iteration is worth √2
   plain rho steps.
@@ -249,7 +286,7 @@ On the current build, 2 × B300 at K=256 would need ~7.0 days of search plus ~0.
 about 7.5 days. The auto-tuner picks K=256 by itself, so the command is just:
 
 ```bash
-RHO_ARGS="--dp 25" ./run.sh 0208ef779156071f71cf7939b6ff12
+RHO_ARGS="--dp 25" ./run.sh eccp-109
 ```
 
 **Detection delay:** a collision is noticed only when both colliding walks reach their next

@@ -8,8 +8,9 @@
 #   ./run.sh sign "message" [pubkey]         sign once that key is found
 #   ./run.sh verify "message" R S [pubkey]   check a signature (needs only the public key)
 #   ./run.sh pull "ssh -p PORT root@HOST" [pubkey]   keep fetching another machine's progress (run on
-#                                            the collecting machine, in its own terminal; REMOTE_DIR
-#                                            = folder of this project there, default /workspace/curves)
+#                                            the collecting machine, in its own terminal; finds the
+#                                            project at /curves, /workspace/curves or ~/curves there,
+#                                            or set REMOTE_DIR=/path)
 # <pubkey> forms:  X Y  |  X,Y  (decimal or 0x hex)  |  SEC1 hex 04XXYY / 02XX / 03XX
 # Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
@@ -192,12 +193,15 @@ case "${1:-}" in
   pull)
     [ $# -ge 2 ] || usage
     SSH_CMD=$2; shift 2; setup_key "$@"
-    REMOTE_DIR=${REMOTE_DIR:-/workspace/curves}
+    if [ -z "${REMOTE_DIR:-}" ]; then   # find the project on the other machine
+      REMOTE_DIR=$($SSH_CMD 'for d in /curves /workspace/curves "$HOME/curves" /root/curves; do [ -f "$d/run.sh" ] && { echo "$d"; break; }; done' 2>/dev/null | tail -1)
+      [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /curves, /workspace/curves, ~/curves); set REMOTE_DIR=/path"
+    fi
     remote="$REMOTE_DIR/$DPFILE"
     name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -c 'A-Za-z0-9._-' '_')
     dest="$RUNDIR/imports/$name.bin"
     mkdir -p "$RUNDIR/imports"
-    echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-300}s (Ctrl-C to stop)"
+    echo "Pulling $remote via '$SSH_CMD' into $dest every ${PULL_EVERY:-30}s (Ctrl-C to stop)"
     while true; do
       have=$(stat -c %s "$dest" 2>/dev/null || echo 0)
       if size=$($SSH_CMD "stat -c %s '$remote'" 2>/dev/null) && [ "$size" -ge $HDR_SIZE ] 2>/dev/null; then
@@ -210,7 +214,7 @@ case "${1:-}" in
       else
         echo "$(date +%H:%M:%S) could not reach $remote yet"
       fi
-      sleep "${PULL_EVERY:-300}"
+      sleep "${PULL_EVERY:-30}"
     done
     ;;
   sign)

@@ -131,7 +131,7 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 | Setting | Effect |
 |---|---|
 | `RHO_ARGS="--dp N"` | DP bits (0 = automatic). Must match across machines. |
-| `RHO_ARGS="--k 16\|24\|32\|48\|64\|128\|256"` | walks per GPU thread (default 128). Fewer walks cut the wait between the collision and its detection on large multi-GPU runs, at a small speed cost. |
+| `RHO_ARGS="--k 16\|24\|32\|48\|64\|128\|256"` | walks per GPU thread. `run.sh` picks it by auto-tuning (below); `./rho` alone defaults to 128. Fewer walks cut the wait between the collision and its detection. |
 | *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16, 24, 32, 48, 64, 128 and 256, then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
 | `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
@@ -163,17 +163,16 @@ Setup:
 | same | 256 | 5.84·10^9 | 41.7 days |
 | + packed walk state (28 B/walk), trimmed multiply | 64 | 6.34·10^9 | — |
 | same | 256 | 6.26·10^9 | — |
-| same (current default) | **128** | **7.0–7.2·10^9** | **~34 days** |
+| same | 128 | 7.0–7.2·10^9 | ~34 days |
 | same, +600 MHz effective memory-clock overclock | 128 | **up to 7.8·10^9** | **~31 days** |
 | + Bernstein–Yang (safegcd) inversion, about 2.5× cheaper than Fermat | 16 | 5.7·10^9 (was 4.2·10^9) | — |
 | same | 64 | 7.0·10^9 (was 6.2–6.9·10^9) | — |
 | same | 128 | 7.1·10^9 | ~34 days |
+| same, cool GPU (auto-tuner at the start of a real run) | **256** | **8.2·10^9** | **~30 days** |
 
 The 3090 is limited mostly by integer arithmetic and its 420 W power cap. An experiment that
 removed all walk-state memory traffic gained only 4% at K=16 and 11% at K=64, so overclocking
-the memory helps only a little. For reference, a B300 measured 1.345·10^10 iterations/s (about 18
-days alone) on the build before these optimizations. See below for 2 × B300 on the current
-build.
+the memory helps only a little. For B300, RTX 5090 and RTX PRO 6000 results, see below.
 
 Estimate for any GPU or cluster: expected time ≈ 2.1·10^16 / (total iterations/s). Add the
 detection delay: about 2^dp × (walks / iterations/s) seconds, where the solver prints its
@@ -192,14 +191,20 @@ Auto-tuner output, 6 s per setting, current build (Bernstein–Yang inversion):
 | 256 | 1.46·10^10 | 22.3 M |
 
 Blocks per SM made little difference (1.79·10^10 at both `--bps 1` and `--bps 4`, at K=32). Unlike the 3090 and
-B300, the 5090 is fastest at small K. Alone it needs ~13.4 days on average.
+B300, the 5090 is fastest at small K. Alone it needs ~13.4 days on average. K=24 and K=48 were added after this
+run and have not been measured on a 5090 yet.
+
+16 × RTX 5090 in one pod (auto-tuned to K=32, dp 24 automatic): **2.92·10^11 iterations/s** sustained, i.e.
+1.82·10^10 per GPU, the same as one GPU alone.
 
 RTX PRO 6000 Blackwell Workstation (sm_120, 188 SMs), same build: K=16 1.83·10^10, **K=32 1.93·10^10**
 (1.84·10^10 sustained), K=64 1.64·10^10, K=128 1.54·10^10, K=256 1.46·10^10. That is only ~1% more than the
 5090 despite 10% more SMs. For comparison, the ecdlp.live solver that broke this key on 2026-12-08 reported
 3.06·10^10 per GPU on this card.
 
-## Benchmarks: 2 × B300 SXM6 (sm_103, 148 SMs each), CUDA 13.2
+## Benchmarks: B300 SXM6 (sm_103, 148 SMs)
+
+2 × B300, CUDA 13.2, older build (Fermat inversion):
 
 | K | Iterations/s (both GPUs) | Walks | Expected work | + detection delay at dp 25 | Expected total |
 |---|---|---|---|---|---|
@@ -216,22 +221,23 @@ One B300 SXM6 on the current build (Bernstein–Yang inversion), auto-tuner, 6 s
 That is +8% at K=256 and +12% at K=128 over the older build in the table above. Unlike the 5090, the B300 is
 fastest at large K: its HBM keeps up with the larger working set.
 
-The B300 gains much more from a large K than the 3090 does, since the shared inversion
-is a bigger share of its work. Command for this pod:
+On the current build, 2 × B300 at K=256 would need ~7.0 days of search plus ~0.4 days of detection delay,
+about 7.5 days. The auto-tuner picks K=256 by itself, so the command is just:
 
 ```bash
-RHO_ARGS="--dp 25 --k 256" ./run.sh 0208ef779156071f71cf7939b6ff12
+RHO_ARGS="--dp 25" ./run.sh 0208ef779156071f71cf7939b6ff12
 ```
 
 **Detection delay:** a collision is noticed only when both colliding walks reach their next
-DP. That costs about walks × 2^dp extra iterations, during which every GPU keeps running.
-More walks (larger K, more GPUs) make the delay longer. Pick K by the lowest *total*, not the
-highest speed:
-total ≈ (2.1·10^16 + walks × 2^dp) / (iterations/s). The solver prints its walk count
-at startup.
+DP. Each walk needs about 2^dp of its own steps for that, so the delay is about
+2^dp × walks per GPU / iterations/s per GPU. A larger K or a larger dp makes it longer.
+More GPUs do not lengthen it in hours, but they shorten the search, so the delay becomes a
+larger share of the total. Pick K by the lowest *total*, not the highest speed:
+total ≈ (2.1·10^16 + walks × 2^dp) / (iterations/s). The auto-tuner does this for one
+machine. The solver prints its walk count at startup.
 
-Always pass `--dp 25` explicitly. `bench` picks its own dp from the walk count (24 or 26
-above), and a run must use the same dp as the other machines.
+Always pass `--dp 25` explicitly. Without it, the solver picks dp from the walk count (24 on
+16 × 5090, 25–29 on single GPUs), and a run must use the same dp as the other machines.
 
 ## Estimates: 16 × RTX 5090 vs 16 × B300
 
@@ -261,11 +267,11 @@ assume 16 GPUs scale linearly from one, which the 16 × 5090 run confirmed for t
 per GPU at K=32).
 
 Caveats:
-- The 5090 speed is extrapolated from the RTX 3090 results above. On the 3090, K=64 is only
-  ~3% slower than K=128, so K=64 is assumed for the 5090. On the B300, K=64 was 17% slower.
-  Bench K=64 and K=128 on a 5090 and use the formula above to choose.
-- Cost scales with the run's actual length: a 90% run costs about 1.7× the average.
+- 5090 speeds are measured: 1.78·10^10 at K=16 from a 6 s tuner bench, and 1.82·10^10 at
+  K=32 sustained on 16 GPUs. K=24 has not been measured on a 5090 and may do slightly better.
+- B300 speeds come from one B300 (6 s tuner bench) and assume 16 GPUs scale linearly.
+- Cost scales with the run's actual length: a 90% run costs about 1.6–1.7× the average.
 - The two setups can be combined: run both at once on the same `--dp` and use `pull` to
   merge the DPs. The time then follows the total speed.
-- Prices change. The hourly rates above are examples, not quotes. The 5090s do about as
-  much work as the B300s for roughly 1/10–1/20 of the price.
+- Prices are RunPod rates seen on 2026-12-08 and change over time. At those rates a key
+  costs about 1/20 as much on 5090s as on B300s.

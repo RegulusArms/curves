@@ -1,5 +1,5 @@
 // Parallel Pollard rho with the negation map, for ECDLP over prime fields up to
-// 124 bits, e.g. the Certicom ECCp-109 challenge.
+// 110 bits, e.g. the Certicom ECCp-109 challenge.
 //
 // Walk state: canonical point X = a*G + s*b0*Q (s = +-1), where b0 is fixed per
 // walk and only the host knows it, so the GPU tracks just a and the sign s.
@@ -48,10 +48,13 @@ static const u32 ALPHA = 2048;           // cycle-check period (iterations, powe
 static const u32 BETA = 48;              // cycle-check window (longest loop detected)
 static const u32 TMAX = 3;               // look-ahead retries before forcing a step
 
-// Flags live in bits 28..31 of the top limb (bits 124..127), so values must be < 2^124.
+// Walk state is packed into 28 bytes (p < 2^110, so a coordinate's top limb has 14 bits):
+//   X (uint4): x limbs 0-2, and in .w: x limb 3 (bits 0-13), y limb 3 (bits 14-27), flags (28-31)
+//   Y (3 u32 planes of nwalks words): y limbs 0-2
 static const u32 X_T_SHIFT = 29;         // X.w bits 29-30: look-ahead counter t
 static const u32 X_ESC = 1u << 31;       // X.w bit 31: escape on the next step
-static const u32 FLAG_MASK = 0x0fffffffu;
+static const u32 TOP_BITS = 14;
+static const u32 TOP_MASK = (1u << TOP_BITS) - 1;
 
 // ============================================================================
 // Device field arithmetic: 4x32-bit limbs, Montgomery form with R = 2^128
@@ -95,7 +98,7 @@ __device__ __forceinline__ fe fsub(const fe &a, const fe &b) {
 }
 
 // One CIOS round in PTX carry chains: t = (t + a*b + m*p) / 2^32, m = t0*pinv.
-// With p < 2^124 the running value stays below 2^157, so 5 limbs suffice.
+// With inputs < 2p < 2^111 the running value stays below 2^144, so 5 limbs suffice.
 #define CIOS_ROUND(BI)                                                          \
     asm("{\n\t.reg .u32 m;\n\t"                                                 \
         "mad.lo.cc.u32  %0, %5, %9, %0;\n\t"                                    \
@@ -122,11 +125,44 @@ __device__ __forceinline__ fe fsub(const fe &a, const fe &b) {
           "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(pinv));                       \
     t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = 0;
 
-__device__ __forceinline__ fe fmul(const fe &a, const fe &b) {
+// Lazy ("_r") versions skip the final subtraction: for inputs < 2p the result is < 2p,
+// because 4p < R = 2^128. Use them where the result only feeds another multiplication.
+// Last round: inputs are < 2p < 2^111, so a3*b3 < 2^30 and its high word is always 0.
+#define CIOS_ROUND_LAST(BI)                                                     \
+    asm("{\n\t.reg .u32 m;\n\t"                                                 \
+        "mad.lo.cc.u32  %0, %5, %9, %0;\n\t"                                    \
+        "madc.lo.cc.u32 %1, %6, %9, %1;\n\t"                                    \
+        "madc.lo.cc.u32 %2, %7, %9, %2;\n\t"                                    \
+        "madc.lo.cc.u32 %3, %8, %9, %3;\n\t"                                    \
+        "addc.u32       %4, %4, 0;\n\t"                                         \
+        "mad.hi.cc.u32  %1, %5, %9, %1;\n\t"                                    \
+        "madc.hi.cc.u32 %2, %6, %9, %2;\n\t"                                    \
+        "madc.hi.cc.u32 %3, %7, %9, %3;\n\t"                                    \
+        "addc.u32       %4, %4, 0;\n\t"                                         \
+        "mul.lo.u32     m, %0, %14;\n\t"                                        \
+        "mad.lo.cc.u32  %0, m, %10, %0;\n\t"                                    \
+        "madc.lo.cc.u32 %1, m, %11, %1;\n\t"                                    \
+        "madc.lo.cc.u32 %2, m, %12, %2;\n\t"                                    \
+        "madc.lo.cc.u32 %3, m, %13, %3;\n\t"                                    \
+        "addc.u32       %4, %4, 0;\n\t"                                         \
+        "mad.hi.cc.u32  %1, m, %10, %1;\n\t"                                    \
+        "madc.hi.cc.u32 %2, m, %11, %2;\n\t"                                    \
+        "madc.hi.cc.u32 %3, m, %12, %3;\n\t"                                    \
+        "madc.hi.u32    %4, m, %13, %4;\n\t}"                                   \
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3), "+r"(t4)                      \
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(BI),          \
+          "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(pinv));                       \
+    t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = 0;
+
+__device__ __forceinline__ fe fmul_r(const fe &a, const fe &b) {
     const u32 p0 = cP[0], p1 = cP[1], p2 = cP[2], p3 = cP[3], pinv = cPinv;
     u32 t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
-    CIOS_ROUND(b.v[0]) CIOS_ROUND(b.v[1]) CIOS_ROUND(b.v[2]) CIOS_ROUND(b.v[3])
+    CIOS_ROUND(b.v[0]) CIOS_ROUND(b.v[1]) CIOS_ROUND(b.v[2]) CIOS_ROUND_LAST(b.v[3])
     fe r; r.v[0] = t0; r.v[1] = t1; r.v[2] = t2; r.v[3] = t3;
+    return r;
+}
+__device__ __forceinline__ fe fmul(const fe &a, const fe &b) {
+    fe r = fmul_r(a, b);
     if (geq_c(r.v, cP)) sub_c(r.v, cP);
     return r;
 }
@@ -153,7 +189,7 @@ __device__ __forceinline__ fe fmul_c(const fe &a, const fe &b) {
 }
 
 // Montgomery squaring: 10 limb products for the square instead of 16, then SOS reduction
-__device__ __forceinline__ fe fsqr(const fe &x) {
+__device__ __forceinline__ fe fsqr_r(const fe &x) {
     const u32 *a = x.v;
     u32 t[8];
     u64 c;
@@ -174,7 +210,7 @@ __device__ __forceinline__ fe fsqr(const fe &x) {
     u64 carry = 0;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        u64 sq = (u64)a[i] * a[i];
+        u64 sq = i == 3 ? (u64)(a[3] * a[3]) : (u64)a[i] * a[i];   // a3 < 2^15: no high word
         c = (u64)t[2 * i] + (u32)sq + carry;               t[2 * i] = (u32)c;
         c = (u64)t[2 * i + 1] + (sq >> 32) + (c >> 32);    t[2 * i + 1] = (u32)c;
         carry = c >> 32;
@@ -189,24 +225,28 @@ __device__ __forceinline__ fe fsqr(const fe &x) {
         for (int k = i + 4; k < 8; k++) { c = (u64)t[k] + (c >> 32); t[k] = (u32)c; }
     }
     fe r; r.v[0] = t[4]; r.v[1] = t[5]; r.v[2] = t[6]; r.v[3] = t[7];
+    return r;
+}
+__device__ __forceinline__ fe fsqr(const fe &x) {
+    fe r = fsqr_r(x);
     if (geq_c(r.v, cP)) sub_c(r.v, cP);
     return r;
 }
 
 __device__ __forceinline__ fe fone() { fe r; for (int i = 0; i < 4; i++) r.v[i] = cOne[i]; return r; }
 
-// a^(p-2), fixed 4-bit window
+// a^(p-2), fixed 4-bit window. Input and result are < 2p (not fully reduced).
 __device__ fe finv(const fe &a) {
     fe tbl[16];
     tbl[0] = fone(); tbl[1] = a;
 #pragma unroll
-    for (int i = 2; i < 16; i++) tbl[i] = fmul(tbl[i - 1], a);
+    for (int i = 2; i < 16; i++) tbl[i] = fmul_r(tbl[i - 1], a);
     int top = (cExpBits - 1) & ~3;
     fe r = tbl[(cExp[top >> 5] >> (top & 31)) & 15];
     for (int i = top - 4; i >= 0; i -= 4) {
-        r = fsqr(r); r = fsqr(r); r = fsqr(r); r = fsqr(r);
+        r = fsqr_r(r); r = fsqr_r(r); r = fsqr_r(r); r = fsqr_r(r);
         u32 w = (cExp[i >> 5] >> (i & 31)) & 15;
-        if (w) r = fmul(r, tbl[w]);
+        if (w) r = fmul_r(r, tbl[w]);
     }
     return r;
 }
@@ -291,12 +331,18 @@ struct DPRec { uint4 x; u64 start_gi, dp_gi; u32 walk, rc, pad[2]; };   // x in 
 
 struct RTab { uint4 x[R_COUNT], y[R_COUNT], c[R_COUNT]; };
 
-__global__ void init_kernel(uint4 *X, uint4 *Y, const uint4 *TG, const uint4 *TQ, u32 nwalks) {
+// Store a canonical point (x, y) and flags into the packed walk state
+__device__ __forceinline__ void put_walk(uint4 *X, u32 *Y, u32 nw, u32 w, uint4 x, const uint4 &y, u32 flags) {
+    x.w |= (y.w << TOP_BITS) | flags;
+    X[w] = x; Y[w] = y.x; Y[nw + w] = y.y; Y[2 * nw + w] = y.z;
+}
+
+__global__ void init_kernel(uint4 *X, u32 *Y, const uint4 *TG, const uint4 *TQ, u32 nwalks) {
     u32 w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= nwalks) return;
     uint4 x, y;
     start_point(w, 0, TG, TQ, x, y);
-    X[w] = x; Y[w] = y;
+    put_walk(X, Y, nwalks, w, x, y, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -306,7 +352,7 @@ __global__ void init_kernel(uint4 *X, uint4 *Y, const uint4 *TG, const uint4 *TQ
 // ----------------------------------------------------------------------------
 template <int K>
 __global__ void __launch_bounds__(256, 3)
-walk_kernel(uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const uint4 *TQ,
+walk_kernel(uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, const uint4 *TQ,
             const RTab *tab, int iters, u64 iter_base, DPRec *out, u32 *cnt, u32 cap) {
     __shared__ uint4 sRx[R_COUNT], sRy[R_COUNT];   // 32 KB
     for (int i = threadIdx.x; i < R_COUNT; i += blockDim.x) { sRx[i] = tab->x[i]; sRy[i] = tab->y[i]; }
@@ -314,14 +360,16 @@ walk_kernel(uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, cons
 
     const u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     const u32 nth = gridDim.x * blockDim.x;
-    fe pre[K];
+    const u32 nw = nth * K;
+    // Prefix products (< 2p < 2^111): limbs 0-2 here, the two 15-bit top limbs of walks 2m, 2m+1 in preH[m]
+    u32 pre0[K], pre1[K], pre2[K], preH[K / 2];
 
-    // dx for the step a walk will take next (state packed as in X: flags in the top bits)
+    // dx for the step a walk will take next (packed X word)
     auto next_dx = [&](uint4 q) -> fe {
         fe rx;
         if (q.w & X_ESC) rx = ld(cEx);
         else { u32 j = (q.x + ((q.w >> X_T_SHIFT) & 3)) & (R_COUNT - 1); rx = ld(sRx[j]); }
-        q.w &= FLAG_MASK;
+        q.w &= TOP_MASK;
         return fsub(rx, ld(q));
     };
 
@@ -329,7 +377,16 @@ walk_kernel(uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, cons
     // of iteration i, the prefix products for iteration i+1 are built, so each walk
     // is read once per iteration. The walk order reverses every iteration.
     fe acc = fone();
-    for (int k = 0; k < K; k++) { pre[k] = acc; acc = fmul(acc, next_dx(X[k * nth + tid])); }
+    for (int m = 0; m < K / 2; m++) {
+        u32 h = 0;
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int k = 2 * m + e;
+            pre0[k] = acc.v[0]; pre1[k] = acc.v[1]; pre2[k] = acc.v[2]; h |= acc.v[3] << (16 * e);
+            acc = fmul_r(acc, next_dx(X[k * nth + tid]));
+        }
+        preH[m] = h;
+    }
 
     for (int it = 0; it < iters; it++) {
         const u64 gi = iter_base + it;
@@ -339,56 +396,69 @@ walk_kernel(uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG, cons
 
         fe inv = finv(acc);
         acc = fone();
-        for (int kk = 0; kk < K; kk++) {
-            const int k = fwd ? kk : K - 1 - kk;
-            const u32 w = k * nth + tid;
-            uint4 q = X[w];
-            const u32 flags = q.w & ~FLAG_MASK;
-            const bool esc = flags & X_ESC;
-            const u32 t = (flags >> X_T_SHIFT) & 3;
-            q.w &= FLAG_MASK;
-            const fe x = ld(q), y = ld(Y[w]);
-            u32 j = 0;
-            fe rx, ry;
-            if (esc) { rx = ld(cEx); ry = ld(cEy); }
-            else { j = (x.v[0] + t) & (R_COUNT - 1); rx = ld(sRx[j]); ry = ld(sRy[j]); }
-            const fe dx = fsub(rx, x);
-            const fe dinv = fmul(inv, pre[k]);
-            inv = fmul(inv, dx);
-            const fe lam = fmul(fsub(ry, y), dinv);
-            const fe x3 = fsub(fsub(fsqr(lam), x), rx);
+        for (int mm = 0; mm < K / 2; mm++) {
+            const int m = fwd ? mm : K / 2 - 1 - mm;
+            const u32 hold = preH[m];
+            u32 hnew = 0;
+#pragma unroll
+            for (int ee = 0; ee < 2; ee++) {
+                const int e = fwd ? ee : 1 - ee;
+                const int k = 2 * m + e;
+                const u32 w = k * nth + tid;
+                uint4 q = X[w];
+                const bool esc = q.w & X_ESC;
+                const u32 t = (q.w >> X_T_SHIFT) & 3;
+                const u32 ytop = (q.w >> TOP_BITS) & TOP_MASK;
+                q.w &= TOP_MASK;
+                const fe x = ld(q);
+                fe y; y.v[0] = Y[w]; y.v[1] = Y[nw + w]; y.v[2] = Y[2 * nw + w]; y.v[3] = ytop;
+                u32 j = 0;
+                fe rx, ry;
+                if (esc) { rx = ld(cEx); ry = ld(cEy); }
+                else { j = (x.v[0] + t) & (R_COUNT - 1); rx = ld(sRx[j]); ry = ld(sRy[j]); }
+                const fe dx = fsub(rx, x);
+                fe pk; pk.v[0] = pre0[k]; pk.v[1] = pre1[k]; pk.v[2] = pre2[k]; pk.v[3] = (hold >> (16 * e)) & 0xffff;
+                const fe dinv = fmul_r(inv, pk);
+                inv = fmul_r(inv, dx);
+                const fe lam = fmul_r(fsub(ry, y), dinv);   // < 2p; fsqr/fmul below reduce fully
+                const fe x3 = fsub(fsub(fsqr(lam), x), rx);
 
-            uint4 nx;
-            if (!esc && t < TMAX && (x3.v[0] & (R_COUNT - 1)) == j) {
-                q.w |= (t + 1) << X_T_SHIFT;          // would 2-cycle: retry with next entry
-                nx = q;
-                X[w] = nx;
-            } else {
-                fe y3 = fsub(fmul(lam, fsub(x, x3)), y);
-                if (y3.v[0] & 1) y3 = fneg(y3);
-                if ((x3.v[1] & cDPmask) == 0) {
-                    u32 idx = atomicAdd(cnt, 1u);
-                    u32 rc = RC[w];
-                    if (idx < cap) {
-                        DPRec r;
-                        r.x = st(x3); r.start_gi = SG[w]; r.dp_gi = gi; r.walk = w; r.rc = rc;
-                        r.pad[0] = r.pad[1] = 0;
-                        out[idx] = r;
-                    }
-                    uint4 ny;
-                    start_point(w, rc + 1, TG, TQ, nx, ny);
-                    X[w] = nx; Y[w] = ny; RC[w] = rc + 1; SG[w] = gi + 1; CX[w] = 0;
-                } else {
-                    nx = st(x3);
-                    const u64 xlo = ((u64)x3.v[1] << 32) | x3.v[0];
-                    if (save) CX[w] = xlo;
-                    else if (check && CX[w] == xlo) nx.w |= X_ESC;   // back where we were: fruitless cycle
+                uint4 nx;
+                if (!esc && t < TMAX && (x3.v[0] & (R_COUNT - 1)) == j) {
+                    nx = q;                                   // would 2-cycle: retry with next entry
+                    nx.w |= (ytop << TOP_BITS) | ((t + 1) << X_T_SHIFT);
                     X[w] = nx;
-                    Y[w] = st(y3);
+                } else {
+                    fe y3 = fsub(fmul(lam, fsub(x, x3)), y);
+                    if (y3.v[0] & 1) y3 = fneg(y3);
+                    if ((x3.v[1] & cDPmask) == 0) {
+                        u32 idx = atomicAdd(cnt, 1u);
+                        u32 rc = RC[w];
+                        if (idx < cap) {
+                            DPRec r;
+                            r.x = st(x3); r.start_gi = SG[w]; r.dp_gi = gi; r.walk = w; r.rc = rc;
+                            r.pad[0] = r.pad[1] = 0;
+                            out[idx] = r;
+                        }
+                        uint4 ny;
+                        start_point(w, rc + 1, TG, TQ, nx, ny);
+                        put_walk(X, Y, nw, w, nx, ny, 0);
+                        nx.w |= ny.w << TOP_BITS;
+                        RC[w] = rc + 1; SG[w] = gi + 1; CX[w] = 0;
+                    } else {
+                        nx = st(x3);
+                        u32 flags = 0;
+                        const u64 xlo = ((u64)x3.v[1] << 32) | x3.v[0];
+                        if (save) CX[w] = xlo;
+                        else if (check && CX[w] == xlo) flags = X_ESC;   // back where we were: fruitless cycle
+                        put_walk(X, Y, nw, w, nx, st(y3), flags);
+                        nx.w |= (y3.v[3] << TOP_BITS) | flags;
+                    }
                 }
+                pre0[k] = acc.v[0]; pre1[k] = acc.v[1]; pre2[k] = acc.v[2]; hnew |= acc.v[3] << (16 * e);
+                acc = fmul_r(acc, next_dx(nx));
             }
-            pre[k] = acc;
-            acc = fmul(acc, next_dx(nx));
+            preH[m] = hnew;
         }
     }
 }
@@ -618,7 +688,7 @@ static bool try_solve(const Curve &C, const Replayed &e1, const Replayed &e2, u1
 }
 
 template <int K>
-static void launch_walk(int blocks, int threads, uint4 *X, uint4 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG,
+static void launch_walk(int blocks, int threads, uint4 *X, u32 *Y, u64 *CX, u32 *RC, u64 *SG, const uint4 *TG,
                         const uint4 *TQ, const RTab *tab, int iters, u64 base, DPRec *out, u32 *cnt, u32 cap) {
     walk_kernel<K><<<blocks, threads>>>(X, Y, CX, RC, SG, TG, TQ, tab, iters, base, out, cnt, cap);
 }
@@ -627,7 +697,7 @@ int main(int argc, char **argv) {
     const char *params = nullptr, *dpfile = "dps.bin";
     std::string gpus;
     std::vector<std::string> imports;
-    int dp = 0, blocks = 0, threads = 256, verify_dps = 0, selftest = 0, K = 64;
+    int dp = 0, blocks = 0, threads = 256, verify_dps = 0, selftest = 0, K = 128;
     u64 table_seed = 0x109109109ull, session = 0;
     double target_ms = 400, bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -647,7 +717,7 @@ int main(int argc, char **argv) {
         else if (s == "--bench") bench = atof(next());
         else if (s == "--ms") target_ms = atof(next());
         else {
-            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU] [--gpus 0,1,..] [--k 16|32|64]\n"
+            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU] [--gpus 0,1,..] [--k 16|32|64|128|256]\n"
                    "          [--import OTHER_DPFILE]...  (DP files from other machines, re-read while running)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
@@ -671,13 +741,13 @@ int main(int argc, char **argv) {
             fclose(f);
         }
     }
-    if (K != 16 && K != 32 && K != 64) { fprintf(stderr, "--k must be 16, 32 or 64\n"); return 1; }
+    if (K != 16 && K != 32 && K != 64 && K != 128 && K != 256) { fprintf(stderr, "--k must be 16, 32, 64, 128 or 256\n"); return 1; }
 
     Ctx X;
     Curve &C = X.C;
     C = params ? load_params(params) : eccp109();
     Pt G{C.gx, C.gy, false}, Q{C.qx, C.qy, false};
-    if (bitlen(C.p) > 124 || bitlen(C.n) > 124 || !(C.p & 1)) { fprintf(stderr, "p and n must be odd and at most 124 bits\n"); return 1; }
+    if (bitlen(C.p) > 110 || bitlen(C.n) > 124 || !(C.p & 1)) { fprintf(stderr, "p must be odd and at most 110 bits (packed walk state), n at most 124 bits\n"); return 1; }
     if (!on_curve(C, G) || !on_curve(C, Q)) { fprintf(stderr, "G or Q not on curve\n"); return 1; }
     if (!pmul(C, C.n, G).inf) { fprintf(stderr, "n*G != O: wrong order\n"); return 1; }
 
@@ -941,9 +1011,9 @@ int main(int argc, char **argv) {
         const u32 nwalks = (u32)nb * threads * K;
         RTab *dtab; CK(cudaMalloc(&dtab, sizeof(RTab)));
         CK(cudaMemcpy(dtab, htab, sizeof(RTab), cudaMemcpyHostToDevice));
-        uint4 *dX, *dY, *dTG, *dTQ; u64 *dCX, *dSG; u32 *dRC; DPRec *dOut; u32 *dCnt;
+        uint4 *dX, *dTG, *dTQ; u32 *dY; u64 *dCX, *dSG; u32 *dRC; DPRec *dOut; u32 *dCnt;
         const u32 cap = 1u << 18;
-        CK(cudaMalloc(&dX, (size_t)nwalks * 16)); CK(cudaMalloc(&dY, (size_t)nwalks * 16));
+        CK(cudaMalloc(&dX, (size_t)nwalks * 16)); CK(cudaMalloc(&dY, (size_t)nwalks * 12));
         CK(cudaMalloc(&dCX, (size_t)nwalks * 8)); CK(cudaMemset(dCX, 0, (size_t)nwalks * 8));
         CK(cudaMalloc(&dSG, (size_t)nwalks * 8)); CK(cudaMemset(dSG, 0, (size_t)nwalks * 8));
         CK(cudaMalloc(&dRC, (size_t)nwalks * 4)); CK(cudaMemset(dRC, 0, (size_t)nwalks * 4));
@@ -965,6 +1035,8 @@ int main(int argc, char **argv) {
             auto l0 = std::chrono::steady_clock::now();
             if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else if (K == 32) launch_walk<32>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 128) launch_walk<128>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 256) launch_walk<256>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else launch_walk<64>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
             auto l1 = std::chrono::steady_clock::now();

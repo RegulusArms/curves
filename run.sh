@@ -9,7 +9,7 @@
 #   ./run.sh verify "message" R S [pubkey]   check a signature (needs only the public key)
 #   ./run.sh pull "ssh -p PORT root@HOST" [pubkey]   keep fetching another machine's progress (run on
 #                                            the collecting machine, in its own terminal; finds the
-#                                            project at /curves, /workspace/curves or ~/curves there,
+#                                            project at /ECCp-109, /workspace/ECCp-109 or ~/ECCp-109 there,
 #                                            or set REMOTE_DIR=/path)
 # <pubkey> forms:  X Y  |  X,Y  (decimal or 0x hex)  |  SEC1 hex 04XXYY / 02XX / 03XX
 # Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh
@@ -194,8 +194,8 @@ case "${1:-}" in
     [ $# -ge 2 ] || usage
     SSH_CMD=$2; shift 2; setup_key "$@"
     if [ -z "${REMOTE_DIR:-}" ]; then   # find the project on the other machine
-      REMOTE_DIR=$($SSH_CMD 'for d in /curves /workspace/curves "$HOME/curves" /root/curves; do [ -f "$d/run.sh" ] && { echo "$d"; break; }; done' 2>/dev/null | tail -1)
-      [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /curves, /workspace/curves, ~/curves); set REMOTE_DIR=/path"
+      REMOTE_DIR=$($SSH_CMD 'for d in /ECCp-109 /workspace/ECCp-109 "$HOME/ECCp-109" /root/ECCp-109 /curves /workspace/curves "$HOME/curves" /root/curves; do [ -f "$d/run.sh" ] && { echo "$d"; break; }; done' 2>/dev/null | tail -1)
+      [ -n "$REMOTE_DIR" ] || die "could not find the project on the remote machine (tried /ECCp-109, /workspace/ECCp-109, ~/ECCp-109 and the old curves paths); set REMOTE_DIR=/path"
     fi
     remote="$REMOTE_DIR/$DPFILE"
     name=remote-$(printf '%s' "$SSH_CMD" | grep -oE '[^ @]+$' | tr -d '\n' | tr -c 'A-Za-z0-9._-' '_')

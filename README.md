@@ -53,18 +53,18 @@ Progress for each key is kept under `runs/<qx>/`:
   `pull` cannot use it.
 
 ### 2. Get the project onto the pod
-The project lives at `/curves` on the pod. `/workspace/curves` also works; `pull` finds
+The project lives at `/ECCp-109` on the pod. `/workspace/ECCp-109` also works; `pull` finds
 either.
 
 ```bash
 ssh root@<IP> -p <PORT>
-git clone https://github.com/RegulusArms/ECCp-109.git /curves     # first time
-cd /curves && git pull                                          # later, to update
+git clone https://github.com/RegulusArms/ECCp-109.git /ECCp-109     # first time
+cd /ECCp-109 && git pull                                          # later, to update
 ```
 
 If the repository is private, the pod needs access: use a GitHub token or a deploy key.
 Without git, copy the files from your own machine instead:
-`scp -P <PORT> Makefile run.sh rho.cu ecdsa.py root@<IP>:/curves/`
+`scp -P <PORT> Makefile run.sh rho.cu ecdsa.py root@<IP>:/ECCp-109/`
 
 ### 3. Start the solver on the pod
 Run it inside `tmux`, so it keeps going when your SSH session closes:
@@ -72,7 +72,7 @@ Run it inside `tmux`, so it keeps going when your SSH session closes:
 ```bash
 ssh root@<IP> -p <PORT>
 apt-get install -y tmux >/dev/null 2>&1; tmux new -s rho        # reattach later: tmux attach -t rho
-cd /curves
+cd /ECCp-109
 ./run.sh bench 15                                               # optional: check speed
 RHO_ARGS="--dp 25" ./run.sh 0208ef779156071f71cf7939b6ff12
 ```
@@ -109,7 +109,7 @@ The pull also serves as a **backup**: stopping a RunPod pod wipes its container 
 the DPs already on your machine still count.
 
 ### 5. Updating the program on a running pod
-1. Run `git pull` in `/curves` on the pod.
+1. Run `git pull` in `/ECCp-109` on the pod.
 2. Ctrl-C the solver.
 3. Re-run the same command. It rebuilds and resumes from `dps.bin`.
 

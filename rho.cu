@@ -236,7 +236,9 @@ __device__ __forceinline__ fe fsqr(const fe &x) {
 __device__ __forceinline__ fe fone() { fe r; for (int i = 0; i < 4; i++) r.v[i] = cOne[i]; return r; }
 
 // a^(p-2), fixed 4-bit window. Input and result are < 2p (not fully reduced).
-__device__ fe finv(const fe &a) {
+// Used only by start_point (walk restarts, rare): the walk loop uses finv below, which is
+// cheaper, but calling it from start_point too slowed the K=256 walk kernel ~5% on sm_86.
+__device__ fe finv_fermat(const fe &a) {
     fe tbl[16];
     tbl[0] = fone(); tbl[1] = a;
 #pragma unroll
@@ -249,6 +251,117 @@ __device__ fe finv(const fe &a) {
         if (w) r = fmul_r(r, tbl[w]);
     }
     return r;
+}
+
+// ----------------------------------------------------------------------------
+// Inversion by Bernstein-Yang divsteps ("safegcd"), constant time.
+// f = p, g = a; each batch runs 30 divsteps on the low words, giving a matrix T
+// with 2^30 (f', g') = T (f, g). The same matrix updates (d, e), kept so that
+// f = d*a and g = e*a (mod p), with the division by 2^30 made exact by adding
+// a multiple of p (Montgomery-style). Inputs < 2p < 2^111 need at most
+// (49*111 + 57)/17 = 323 divsteps (Bernstein-Yang, Theorem 11.2), so 11 batches.
+// At the end f = +-1, so a^-1 = +-d. Numbers are in signed 30-bit limbs:
+// limbs 0-2 in [0, 2^30), limb 3 signed. |d|, |e| grow by < p per batch.
+// ----------------------------------------------------------------------------
+__constant__ int cP30[4];     // p in 30-bit limbs
+__constant__ u32 cPinv30;     // p^-1 mod 2^30
+__constant__ u32 cR3[4];      // R^3 mod p (turns a plain inverse of a Montgomery value back into Montgomery form)
+__constant__ int cInvBatches; // batches of 30 divsteps
+static const u32 M30 = (1u << 30) - 1;
+
+struct trans { int u, v, q, r; };
+
+// 30 divsteps on the low 32 bits of f and g (only their parities matter; 30 steps use 30 bits)
+__device__ __forceinline__ int divsteps30(int delta, u32 f, u32 g, trans &t) {
+    int u = 1, v = 0, q = 0, r = 1;
+#pragma unroll
+    for (int i = 0; i < 30; i++) {
+        const u32 odd = 0u - (g & 1);                       // all ones if g is odd
+        const u32 sw = odd & (u32)((-delta) >> 31);         // ... and delta > 0: swap, negate
+        // if sw: (f, g, u, v, q, r, delta) <- (g, -f, q, r, -u, -v, -delta)
+        u32 nf = f ^ ((f ^ g) & sw);
+        u32 ng = (g ^ ((g ^ (0u - f)) & sw));
+        int nu = u ^ ((u ^ q) & (int)sw), nv = v ^ ((v ^ r) & (int)sw);
+        int nq = q ^ ((q ^ -u) & (int)sw), nr = r ^ ((r ^ -v) & (int)sw);
+        delta = delta ^ ((delta ^ -delta) & (int)sw);
+        // if g odd: g += f, (q, r) += (u, v)
+        ng += nf & odd; nq += nu & (int)odd; nr += nv & (int)odd;
+        f = nf; g = ng >> 1;
+        u = nu << 1; v = nv << 1; q = nq; r = nr;
+        delta++;
+    }
+    t.u = u; t.v = v; t.q = q; t.r = r;
+    return delta;
+}
+
+// (f, g) <- T (f, g) / 2^30 (exact)
+__device__ __forceinline__ void update_fg(int *f, int *g, const trans &t) {
+    long long cf = (long long)t.u * f[0] + (long long)t.v * g[0];
+    long long cg = (long long)t.q * f[0] + (long long)t.r * g[0];
+    cf >>= 30; cg >>= 30;
+#pragma unroll
+    for (int i = 1; i < 4; i++) {
+        cf += (long long)t.u * f[i] + (long long)t.v * g[i];
+        cg += (long long)t.q * f[i] + (long long)t.r * g[i];
+        f[i - 1] = (int)((u32)cf & M30); g[i - 1] = (int)((u32)cg & M30);
+        cf >>= 30; cg >>= 30;
+    }
+    f[3] = (int)cf; g[3] = (int)cg;
+}
+
+// (d, e) <- (T (d, e) + (md, me) p) / 2^30, md, me in [0, 2^30) chosen to make it exact
+__device__ __forceinline__ void update_de(int *d, int *e, const trans &t) {
+    long long cd = (long long)t.u * d[0] + (long long)t.v * e[0];
+    long long ce = (long long)t.q * d[0] + (long long)t.r * e[0];
+    const long long md = (0u - (u32)cd * cPinv30) & M30, me = (0u - (u32)ce * cPinv30) & M30;
+    cd += md * cP30[0]; ce += me * cP30[0];
+    cd >>= 30; ce >>= 30;
+#pragma unroll
+    for (int i = 1; i < 4; i++) {
+        cd += (long long)t.u * d[i] + (long long)t.v * e[i] + md * cP30[i];
+        ce += (long long)t.q * d[i] + (long long)t.r * e[i] + me * cP30[i];
+        d[i - 1] = (int)((u32)cd & M30); e[i - 1] = (int)((u32)ce & M30);
+        cd >>= 30; ce >>= 30;
+    }
+    d[3] = (int)cd; e[3] = (int)ce;
+}
+
+// Montgomery inverse: input a < 2p, a != 0 mod p; result < 2p.
+__device__ __noinline__ fe finv(const fe &a) {
+    int f[4], g[4], d[4] = {0, 0, 0, 0}, e[4] = {1, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 4; i++) f[i] = cP30[i];
+    g[0] = a.v[0] & M30;
+    g[1] = ((a.v[0] >> 30) | (a.v[1] << 2)) & M30;
+    g[2] = ((a.v[1] >> 28) | (a.v[2] << 4)) & M30;
+    g[3] = (a.v[2] >> 26) | (a.v[3] << 6);
+    int delta = 1;
+    for (int b = 0; b < cInvBatches; b++) {
+        trans t;
+        delta = divsteps30(delta, (u32)f[0] | ((u32)f[1] << 30), (u32)g[0] | ((u32)g[1] << 30), t);
+        update_fg(f, g, t);
+        update_de(d, e, t);
+    }
+    // f = +-1; value = sign(f) * d + 16p (|d| < 12p), as a 128-bit number
+    const long long s = f[3] < 0 ? -1 : 1;
+    unsigned long long lo = 0, hi = 0;
+    {
+        long long c = 0;
+        u32 w[5];
+        // base 2^30 -> base 2^32 via a running signed accumulator
+        long long L[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) L[i] = s * d[i] + 16LL * cP30[i];
+        // value = L0 + L1*2^30 + L2*2^60 + L3*2^90
+        c = L[0] + ((L[1] & 3) << 30);                        w[0] = (u32)c; c >>= 32;
+        c += (L[1] >> 2) + ((L[2] & 15) << 28);               w[1] = (u32)c; c >>= 32;
+        c += (L[2] >> 4) + ((L[3] & 63) << 26);               w[2] = (u32)c; c >>= 32;
+        c += (L[3] >> 6);                                     w[3] = (u32)c;
+        lo = ((unsigned long long)w[1] << 32) | w[0]; hi = ((unsigned long long)w[3] << 32) | w[2];
+    }
+    fe x; x.v[0] = (u32)lo; x.v[1] = (u32)(lo >> 32); x.v[2] = (u32)hi; x.v[3] = (u32)(hi >> 32);
+    fe r3; r3.v[0] = cR3[0]; r3.v[1] = cR3[1]; r3.v[2] = cR3[2]; r3.v[3] = cR3[3];
+    return fmul_r(x, r3);   // x < 28p < 2^115: x * R^3 / R = a^-1 R^2 = Montgomery form of the inverse
 }
 
 __device__ __forceinline__ fe from_mont(const fe &a) { fe one = {{1, 0, 0, 0}}; return fmul(a, one); }
@@ -317,7 +430,7 @@ __device__ __noinline__ void start_point(u32 w, u32 rc, const uint4 *TG, const u
             if (!((s[t][i >> 5] >> (i & 31)) & 1)) continue;
             fe tx = ld(T[2 * i]), ty = ld(T[2 * i + 1]);
             if (inf) { ax = tx; ay = ty; inf = false; continue; }
-            fe lam = fmul(fsub(ty, ay), finv(fsub(tx, ax)));
+            fe lam = fmul(fsub(ty, ay), finv_fermat(fsub(tx, ax)));
             fe x3 = fsub(fsub(fsqr(lam), ax), tx);
             ay = fsub(fmul(lam, fsub(ax, x3)), ay);
             ax = x3;
@@ -469,7 +582,10 @@ __global__ void field_test_kernel(const uint4 *a, const uint4 *b, uint4 *c, uint
     if (i < n) {
         c[i] = st(fmul(ld(a[i]), ld(b[i])));
         d[i] = st(fsqr(ld(a[i])));
-        e[i] = st(fmul(finv(ld(a[i])), ld(a[i])));
+        fe ai = ld(a[i]);
+        if (i & 1) { u64 c = 0; for (int j = 0; j < 4; j++) { c = (u64)ai.v[j] + cP[j] + (c >> 32); ai.v[j] = (u32)c; } }   // a + p < 2p
+        fe inv = finv(ai);
+        e[i] = st(fmul(inv, ld(a[i])));
     }
 }
 
@@ -697,7 +813,7 @@ int main(int argc, char **argv) {
     const char *params = nullptr, *dpfile = "dps.bin";
     std::string gpus;
     std::vector<std::string> imports;
-    int dp = 0, blocks = 0, threads = 256, verify_dps = 0, selftest = 0, K = 128;
+    int dp = 0, blocks = 0, bps = 2, threads = 256, verify_dps = 0, selftest = 0, K = 128;
     u64 table_seed = 0x109109109ull, session = 0;
     double target_ms = 400, bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -707,6 +823,7 @@ int main(int argc, char **argv) {
         else if (s == "--dp") dp = atoi(next());
         else if (s == "--dpfile") dpfile = next();
         else if (s == "--blocks") blocks = atoi(next());
+        else if (s == "--bps") bps = atoi(next());
         else if (s == "--gpus") gpus = next();
         else if (s == "--import") imports.push_back(next());
         else if (s == "--k") K = atoi(next());
@@ -717,7 +834,7 @@ int main(int argc, char **argv) {
         else if (s == "--bench") bench = atof(next());
         else if (s == "--ms") target_ms = atof(next());
         else {
-            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU] [--gpus 0,1,..] [--k 16|32|64|128|256]\n"
+            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|32|64|128|256]\n"
                    "          [--import OTHER_DPFILE]...  (DP files from other machines, re-read while running)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
@@ -741,6 +858,7 @@ int main(int argc, char **argv) {
             fclose(f);
         }
     }
+    if (bps < 1 || bps > 16) { fprintf(stderr, "--bps must be 1..16\n"); return 1; }
     if (K != 16 && K != 32 && K != 64 && K != 128 && K != 256) { fprintf(stderr, "--k must be 16, 32, 64, 128 or 256\n"); return 1; }
 
     Ctx X;
@@ -764,6 +882,15 @@ int main(int argc, char **argv) {
     X.nbits = bitlen(C.n);
     uint4 P4 = to4(C.p), N4 = to4(C.n), One4 = to4(Rmodp), E4 = to4(C.p - 2);
     int expbits = bitlen(C.p - 2);
+    // Bernstein-Yang inversion: p in 30-bit limbs, p^-1 mod 2^30, R^3 mod p, and enough
+    // batches of 30 divsteps for inputs < 2p: (49d + 57)/17 divsteps for d >= 46 bits
+    int P30[4];
+    for (int i = 0; i < 4; i++) P30[i] = (int)((C.p >> (30 * i)) & ((1u << 30) - 1));
+    P30[3] = (int)(C.p >> 90);
+    u32 pinv30 = inv32 & ((1u << 30) - 1);
+    uint4 R3_4 = to4(mulm(mulm(Rmodp, Rmodp, C.p), Rmodp, C.p));
+    int inv_batches;
+    { int dbits = std::max(46, bitlen(C.p) + 1); inv_batches = ((49 * dbits + 57) / 17 + 29) / 30; }
 
     std::mt19937_64 rng(std::random_device{}() ^ ((u64)std::random_device{}() << 32));
     if (!session) session = rng();
@@ -804,7 +931,7 @@ int main(int argc, char **argv) {
         int d = devs[di];
         if (d < 0 || d >= ndev) { fprintf(stderr, "no GPU %d\n", d); return 1; }
         cudaDeviceProp prop; CK(cudaGetDeviceProperties(&prop, d));
-        devblocks[di] = blocks ? blocks : prop.multiProcessorCount * 2;
+        devblocks[di] = blocks ? blocks : prop.multiProcessorCount * bps;
         all_walks += (u64)devblocks[di] * threads * K;
         printf("GPU %d: %s, %d SMs, sm_%d%d, %d blocks\n", d, prop.name, prop.multiProcessorCount, prop.major, prop.minor, devblocks[di]);
     }
@@ -828,6 +955,10 @@ int main(int argc, char **argv) {
         CK(cudaMemcpyToSymbol(cOne, &One4, 16));
         CK(cudaMemcpyToSymbol(cExp, &E4, 16));
         CK(cudaMemcpyToSymbol(cExpBits, &expbits, 4));
+        CK(cudaMemcpyToSymbol(cP30, P30, 16));
+        CK(cudaMemcpyToSymbol(cPinv30, &pinv30, 4));
+        CK(cudaMemcpyToSymbol(cR3, &R3_4, 16));
+        CK(cudaMemcpyToSymbol(cInvBatches, &inv_batches, 4));
         CK(cudaMemcpyToSymbol(cPinv, &pinv, 4));
         CK(cudaMemcpyToSymbol(cDPmask, &X.dpmask, 4));
         CK(cudaMemcpyToSymbol(cNbits, &X.nbits, 4));
@@ -1001,6 +1132,7 @@ int main(int argc, char **argv) {
     u64 total_walks = 0;
     for (size_t di = 0; di < G_N; di++) { dev_steps[di] = 0; dev_dps[di] = 0; total_walks += (u64)devblocks[di] * threads * K; }
     int verified = 0;
+    std::atomic<int> nready(0);   // GPUs done initializing their walks (bench timing starts after all are)
     auto t_start = std::chrono::steady_clock::now();
 
     auto worker = [&](size_t di) {
@@ -1024,6 +1156,7 @@ int main(int argc, char **argv) {
         CK(cudaMemset(dCnt, 0, 4));
         init_kernel<<<(nwalks + 255) / 256, 256>>>(dX, dY, dTG, dTQ, nwalks);
         CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+        nready++;
 
         std::vector<DPRec> hOut;
         std::vector<FileRec> frec;
@@ -1088,11 +1221,14 @@ int main(int argc, char **argv) {
         std::vector<std::thread> threads_v;
         for (size_t di = 0; di < G_N; di++) threads_v.emplace_back(worker, di);
         auto tlast = std::chrono::steady_clock::now(), tlast_imp = tlast;
+        auto t_bench = tlast;
+        bool bench_started = false;
         while (!solved) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             auto now = std::chrono::steady_clock::now();
             double el = std::chrono::duration<double>(now - t_start).count();
-            if (bench && el > bench) {
+            if (bench && !bench_started && nready == (int)G_N) { bench_started = true; t_bench = now; }
+            if (bench && bench_started && std::chrono::duration<double>(now - t_bench).count() > bench) {
                 stop = true;
                 for (auto &t : threads_v) t.join();
                 double rate = 0;
@@ -1102,6 +1238,9 @@ int main(int argc, char **argv) {
                 }
                 printf("bench: total %.4e iterations/s (%.4e effective steps/s with negation map), K=%d\n", rate, rate * sqrt(2.0), K);
                 printf("expected time for this curve: %.1f days\n", expected / rate / 86400.0);
+                // for run.sh's auto-tuner: expected solve time including the detection delay
+                printf("tune: K=%d bps=%d walks=%llu dp=%d rate=%.6e total_s=%.6e\n", K, bps, (unsigned long long)total_walks, dp, rate,
+                       (expected + (double)total_walks * pow(2.0, dp)) / std::max(rate, 1.0));
                 return 0;
             }
             if (!bench && !imps.empty() && std::chrono::duration<double>(now - tlast_imp).count() > 30) {

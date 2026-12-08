@@ -132,6 +132,8 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 |---|---|
 | `RHO_ARGS="--dp N"` | DP bits (0 = automatic). Must match across machines. |
 | `RHO_ARGS="--k 32\|64\|128\|256"` | walks per GPU thread (default 128). Fewer walks cut the wait between the collision and its detection on large multi-GPU runs, at a small speed cost. |
+| *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16–256 and then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
+| `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
 | `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
 | `NVCC_PATH=/path/to/nvcc` | use this compiler |
@@ -163,9 +165,13 @@ Setup:
 | same | 256 | 6.26·10^9 | — |
 | same (current default) | **128** | **7.0–7.2·10^9** | **~34 days** |
 | same, +600 MHz effective memory-clock overclock | 128 | **up to 7.8·10^9** | **~31 days** |
+| + Bernstein–Yang (safegcd) inversion, about 2.5× cheaper than Fermat | 16 | 5.7·10^9 (was 4.2·10^9) | — |
+| same | 64 | 7.0·10^9 (was 6.2–6.9·10^9) | — |
+| same | 128 | 7.1·10^9 | ~34 days |
 
-The 3090 is limited mostly by memory bandwidth, so packing the walk state and overclocking
-the memory help it most. For reference, a B300 measured 1.345·10^10 iterations/s (about 18
+The 3090 is limited mostly by integer arithmetic and its 420 W power cap. An experiment that
+removed all walk-state memory traffic gained only 4% at K=16 and 11% at K=64, so overclocking
+the memory helps only a little. For reference, a B300 measured 1.345·10^10 iterations/s (about 18
 days alone) on the build before these optimizations. See below for 2 × B300 on the current
 build.
 

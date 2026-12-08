@@ -5,6 +5,7 @@
 #   ./run.sh <pubkey>                        solve for any public key on the ECCp-109 curve
 #   ./run.sh setup                           detect GPUs, install the toolchain if needed, build, self-test
 #   ./run.sh bench [seconds]                 measure speed and the expected solve time
+#   ./run.sh tune                            re-measure the best --k / --bps for this machine
 #   ./run.sh sign "message" [pubkey]         sign once that key is found
 #   ./run.sh verify "message" R S [pubkey]   check a signature (needs only the public key)
 #   ./run.sh pull "ssh -p PORT root@HOST" [pubkey]   keep fetching another machine's progress (run on
@@ -13,6 +14,8 @@
 #                                            or set REMOTE_DIR=/path)
 # <pubkey> forms:  X Y  |  X,Y  (decimal or 0x hex)  |  SEC1 hex 04XXYY / 02XX / 03XX
 # Extra solver options can go in RHO_ARGS, e.g. RHO_ARGS="--gpus 0,1" ./run.sh
+# Before solving, walks per thread (--k) and blocks per SM (--bps) are auto-tuned (~1 min, cached in
+# .tune-cache). Skipped when RHO_ARGS sets --k/--bps/--blocks or RHO_TUNE=0; RHO_RETUNE=1 re-measures.
 # Toolchain: existing nvcc > conda > python venv + pip > install Miniforge (force with RHO_TOOLCHAIN=system|conda|pip)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -176,6 +179,51 @@ setup_key() {
 
 command -v python3 >/dev/null || die "python3 is required"
 
+# ---------------------------------------------------------------- auto-tuning
+# Short benches of each --k (then --bps at the best K), scored by expected solve time
+# including the detection delay: (expected work + walks * 2^dp) / speed.
+# Arguments are passed to the benches (--params, --dp). Sets TUNE_ARGS.
+TUNE_CACHE=.tune-cache
+autotune() {
+  TUNE_ARGS=()
+  case " ${RHO_ARGS:-} " in *" --k "*|*" --bps "*|*" --blocks "*) return ;; esac
+  [ "${RHO_TUNE:-1}" = 0 ] && return
+  local secs=${RHO_TUNE_SECS:-6} gpus key hit
+  [ "$secs" -ge 5 ] 2>/dev/null || secs=5   # the solver skips the first 2 s as warm-up
+  gpus=$(nvidia-smi --query-gpu=name --format=csv,noheader | sort | uniq -c | xargs)
+  key="$(cut -d'|' -f2 .build-config)|$gpus|$(echo "$*" | sed -E 's/--params [^ ]+ ?//')|${RHO_ARGS:-}"   # same curve for every key
+  if [ -z "${RHO_RETUNE:-}" ] && [ -f "$TUNE_CACHE" ]; then
+    hit=$(awk -F'\t' -v k="$key" '$1 == k { v = $2 } END { print v }' "$TUNE_CACHE")
+    if [ -n "$hit" ]; then
+      # shellcheck disable=SC2206
+      TUNE_ARGS=($hit)
+      log "tuned settings for this machine: ${TUNE_ARGS[*]} (RHO_RETUNE=1 to re-measure)"
+      return
+    fi
+  fi
+  log "auto-tuning (~$((secs + 2))s per setting, once per machine)"
+  local best="" best_s="" k b line t
+  try() {   # try K BPS [bench args]
+    local tk=$1 tb=$2; shift 2
+    # shellcheck disable=SC2086
+    line=$(./rho --bench "$secs" --k "$tk" --bps "$tb" "$@" ${RHO_ARGS:-} 2>/dev/null | grep '^tune:' || true)
+    if [ -z "$line" ] || echo "$line" | grep -q 'rate=0\.0*e+00'; then log "  --k $tk --bps $tb: no result, skipped"; return; fi
+    t=$(echo "$line" | grep -oE 'total_s=[^ ]+' | cut -d= -f2)
+    log "$(echo "$line" | awk -v t="$t" '{ for (i = 2; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] }
+      printf "  --k %-3s --bps %s: %.3e it/s, %6.2fM walks, dp %s -> expected %.2f days", v["K"], v["bps"], v["rate"], v["walks"] / 1e6, v["dp"], t / 86400 }')"
+    if [ -z "$best_s" ] || awk -v a="$t" -v b="$best_s" 'BEGIN { exit !(a < b) }'; then best="--k $tk --bps $tb"; best_s=$t; fi
+  }
+  local extra=("$@")
+  for k in 16 32 64 128 256; do try "$k" 2 "${extra[@]}"; done
+  [ -n "$best" ] || die "auto-tune: every bench failed (run ./rho --bench 10 to see why)"
+  k=$(echo "$best" | awk '{print $2}')
+  for b in 1 4; do try "$k" "$b" "${extra[@]}"; done
+  log "best: $best (expected $(awk -v t="$best_s" 'BEGIN { printf "%.2f", t / 86400 }') days)"
+  printf '%s\t%s\n' "$key" "$best" >> "$TUNE_CACHE"
+  # shellcheck disable=SC2206
+  TUNE_ARGS=($best)
+}
+
 HDR_SIZE=160 REC_SIZE=48   # DP file layout (rho.cu: DPHeader, FileRec)
 header_dp() { od -An -t u4 -j 152 -N 4 "$1" 2>/dev/null | tr -d ' '; }
 
@@ -187,8 +235,13 @@ case "${1:-}" in
     ;;
   bench)
     build
+    autotune
     # shellcheck disable=SC2086
-    ./rho --bench "${2:-15}" ${RHO_ARGS:-} | grep -E "^GPU|DP bits|bench|expected time"
+    ./rho --bench "${2:-15}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} | grep -E "^GPU|DP bits|bench|expected time"
+    ;;
+  tune)
+    build
+    RHO_RETUNE=1 autotune
     ;;
   pull)
     [ $# -ge 2 ] || usage
@@ -277,7 +330,12 @@ case "${1:-}" in
       fi
     fi
     echo "Working directory for this key: $RUNDIR"
+    # tune with the DP rule this run will use (imports, or the file being resumed)
+    if [ ${#DP_ARGS[@]} -eq 0 ] && [ -f "$DPFILE" ]; then
+      have=$(header_dp "$DPFILE"); [ -n "$have" ] && [ "$have" != 0 ] && DP_ARGS=(--dp "$have")
+    fi
+    autotune --params "$PARAMS" "${DP_ARGS[@]}"
     # shellcheck disable=SC2086
-    ./rho --params "$PARAMS" --dpfile "$DPFILE" "${DP_ARGS[@]}" "${IMPORT_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
+    ./rho --params "$PARAMS" --dpfile "$DPFILE" "${DP_ARGS[@]}" "${IMPORT_ARGS[@]}" "${TUNE_ARGS[@]}" ${RHO_ARGS:-} 2>&1 | tee -a "$RUNDIR/rho.log"
     ;;
 esac

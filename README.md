@@ -131,8 +131,8 @@ iterations. That is a few hours of GPU time on a big GPU, so avoid frequent rest
 | Setting | Effect |
 |---|---|
 | `RHO_ARGS="--dp N"` | DP bits (0 = automatic). Must match across machines. |
-| `RHO_ARGS="--k 32\|64\|128\|256"` | walks per GPU thread (default 128). Fewer walks cut the wait between the collision and its detection on large multi-GPU runs, at a small speed cost. |
-| *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16–256 and then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
+| `RHO_ARGS="--k 16\|24\|32\|48\|64\|128\|256"` | walks per GPU thread (default 128). Fewer walks cut the wait between the collision and its detection on large multi-GPU runs, at a small speed cost. |
+| *(auto-tuning)* | Before solving, `run.sh` benches `--k` 16, 24, 32, 48, 64, 128 and 256, then `--bps` 1/2/4 (~1 min), and keeps the setting with the lowest expected time including the detection delay. The result is cached per GPU set, build and dp in `.tune-cache`. `./run.sh tune` re-measures, `RHO_RETUNE=1` forces it, `RHO_TUNE=0` turns it off, and passing `--k`/`--bps`/`--blocks` in `RHO_ARGS` skips it. `RHO_TUNE_SECS` sets the length of each bench (default 6). |
 | `RHO_ARGS="--bps N"` | thread blocks per SM (default 2) |
 | `RHO_ARGS="--gpus 0,1"` | which GPUs to use (default: all) |
 | `RHO_TOOLCHAIN=system\|conda\|pip` | force how the CUDA compiler is obtained |
@@ -179,6 +179,26 @@ Estimate for any GPU or cluster: expected time ≈ 2.1·10^16 / (total iteration
 detection delay: about 2^dp × (walks / iterations/s) seconds, where the solver prints its
 walk count at startup.
 
+## Benchmarks: RTX 5090 (sm_120, 170 SMs), CUDA 13.4
+
+Auto-tuner output, 6 s per setting, current build (Bernstein–Yang inversion):
+
+| K | Iterations/s | Walks |
+|---|---|---|
+| 16 | 1.78·10^10 | 1.4 M |
+| **32** | **1.87·10^10** (1.82·10^10 sustained) | 2.8 M |
+| 64 | 1.61·10^10 | 5.6 M |
+| 128 | 1.53·10^10 | 11.1 M |
+| 256 | 1.46·10^10 | 22.3 M |
+
+Blocks per SM made little difference (1.79·10^10 at both `--bps 1` and `--bps 4`, at K=32). Unlike the 3090 and
+B300, the 5090 is fastest at small K. Alone it needs ~13.4 days on average.
+
+RTX PRO 6000 Blackwell Workstation (sm_120, 188 SMs), same build: K=16 1.83·10^10, **K=32 1.93·10^10**
+(1.84·10^10 sustained), K=64 1.64·10^10, K=128 1.54·10^10, K=256 1.46·10^10. That is only ~1% more than the
+5090 despite 10% more SMs. For comparison, the ecdlp.live solver that broke this key on 2026-12-08 reported
+3.06·10^10 per GPU on this card.
+
 ## Benchmarks: 2 × B300 SXM6 (sm_103, 148 SMs each), CUDA 13.2
 
 | K | Iterations/s (both GPUs) | Walks | Expected work | + detection delay at dp 25 | Expected total |
@@ -209,19 +229,21 @@ above), and a run must use the same dp as the other machines.
 Time to break one ECCp-109 key, for each setup running alone at `--dp 25`. With 16 GPUs
 the detection delay is large, so a smaller K wins here even though it runs slower.
 
-| | 16 × RTX 5090, `--k 64` | 16 × B300, `--k 128` |
+| | 16 × RTX 5090, `--k 16` | 16 × B300, `--k 128` |
 |---|---|---|
-| Speed per GPU | ~1.45·10^10 it/s (**estimate**, not yet measured) | 1.43·10^10 it/s (**measured**) |
-| Total speed | ~2.3·10^11 it/s | ~2.3·10^11 it/s |
-| Detection delay | ~3.6 h | ~6.3 h |
-| 25% chance of the key by | ~19 h | ~22 h |
-| 50% chance by | ~27 h | ~30 h |
-| Average | **~29 h** | **~32 h** |
-| 75% chance by | ~37 h | ~40 h |
-| 90% chance by | ~47 h | ~50 h |
-| 99% chance by | ~65 h | ~68 h |
-| GPU-hours (average) | ~460 | ~510 |
-| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$190–420** | at ~$9/h: **~$4,600** |
+| Speed per GPU | 1.78·10^10 it/s (**measured**) | 1.43·10^10 it/s (**measured**, older build) |
+| Total speed | ~2.8·10^11 it/s | ~2.3·10^11 it/s |
+| Detection delay | ~0.7 h | ~6.3 h |
+| 25% chance of the key by | ~13 h | ~22 h |
+| 50% chance by | ~20 h | ~30 h |
+| Average | **~21 h** | **~32 h** |
+| 75% chance by | ~28 h | ~40 h |
+| 90% chance by | ~36 h | ~50 h |
+| 99% chance by | ~50 h | ~68 h |
+| GPU-hours (average) | ~340 | ~510 |
+| Cost (average) = GPU-hours × hourly price | at $0.40–0.90/h: **~$140–310** | at ~$9/h: **~$4,600** |
+
+For 16 × 5090, `--k 32` (1.82·10^10 it/s, 1.4 h delay) averages ~21.5 h, nearly the same.
 
 For 16 × B300, K=128 beats K=256 (average ~34 h, with an 11 h delay) and K=64 (~34 h, slower
 GPUs).

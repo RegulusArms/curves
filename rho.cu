@@ -834,7 +834,7 @@ int main(int argc, char **argv) {
         else if (s == "--bench") bench = atof(next());
         else if (s == "--ms") target_ms = atof(next());
         else {
-            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|32|64|128|256]\n"
+            printf("usage: %s [--params FILE] [--dp BITS] [--dpfile FILE] [--blocks N per GPU | --bps BLOCKS_PER_SM] [--gpus 0,1,..] [--k 16|24|32|48|64|128|256]\n"
                    "          [--import OTHER_DPFILE]...  (DP files from other machines, re-read while running)\n"
                    "          [--table-seed S] [--seed S] [--verify-dps N] [--selftest] [--bench SECONDS] [--ms LAUNCH_MS]\n"
                    "Default curve: Certicom ECCp-109.  Params file: lines 'p ...', 'a ...', 'b ...', 'n ...',\n"
@@ -859,7 +859,7 @@ int main(int argc, char **argv) {
         }
     }
     if (bps < 1 || bps > 16) { fprintf(stderr, "--bps must be 1..16\n"); return 1; }
-    if (K != 16 && K != 32 && K != 64 && K != 128 && K != 256) { fprintf(stderr, "--k must be 16, 32, 64, 128 or 256\n"); return 1; }
+    if (K != 16 && K != 24 && K != 32 && K != 48 && K != 64 && K != 128 && K != 256) { fprintf(stderr, "--k must be 16, 24, 32, 48, 64, 128 or 256\n"); return 1; }
 
     Ctx X;
     Curve &C = X.C;
@@ -1167,7 +1167,9 @@ int main(int argc, char **argv) {
         while (!solved && !stop) {
             auto l0 = std::chrono::steady_clock::now();
             if (K == 16) launch_walk<16>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 24) launch_walk<24>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else if (K == 32) launch_walk<32>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
+            else if (K == 48) launch_walk<48>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else if (K == 128) launch_walk<128>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else if (K == 256) launch_walk<256>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);
             else launch_walk<64>(nb, threads, dX, dY, dCX, dRC, dSG, dTG, dTQ, dtab, iters, iter_base, dOut, dCnt, cap);

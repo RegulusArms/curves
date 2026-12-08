@@ -214,7 +214,7 @@ autotune() {
     if [ -z "$best_s" ] || awk -v a="$t" -v b="$best_s" 'BEGIN { exit !(a < b) }'; then best="--k $tk --bps $tb"; best_s=$t; fi
   }
   local extra=("$@")
-  for k in 16 32 64 128 256; do try "$k" 2 "${extra[@]}"; done
+  for k in 16 24 32 48 64 128 256; do try "$k" 2 "${extra[@]}"; done
   [ -n "$best" ] || die "auto-tune: every bench failed (run ./rho --bench 10 to see why)"
   k=$(echo "$best" | awk '{print $2}')
   for b in 1 4; do try "$k" "$b" "${extra[@]}"; done

@@ -1491,7 +1491,7 @@ int main(int argc, char **argv) {
     }
     // Precompute until this many distinct entries (then stop, or idle while waiting for the key)
     const double tab_limit = table_target;
-    auto tab_entries = [&]() { return (double)(tab_n + (table_ram ? 0 : tab_batch.size()) - tab_dups); };
+    auto tab_entries = [&]() { return (double)((table_ram ? (u64)tab_v.size() : tab_n + tab_batch.size()) - tab_dups); };
 
     // Pull in records appended to the import files since the last call (caller holds mtx or is single-threaded).
     auto poll_imports = [&]() {
@@ -1905,7 +1905,13 @@ int main(int argc, char **argv) {
                 if (have >= tab_limit) {
                     if (wait_key.empty()) { printf("\nThe table is full (%.4g entries)\n", have); stopped = true; break; }
                     paused = true;
-                    if (!pause_said) { printf("\nThe table is full (%.4g entries); idling until the key arrives\n", have); fflush(stdout); pause_said = true; }
+                    if (!pause_said) {
+                        u64 steps = cpu_steps; for (size_t di = 0; di < G_N; di++) steps += dev_steps[di];
+                        const double w = table_work(have), rate = steps / std::max(el, 1e-9);
+                        printf("\nThe table is full: %.4g entries (100%% of the target), a solve: ~2^%.2f it, ~%s. "
+                               "The GPUs idle until the key arrives.\n", have, log2(w), dur(w / std::max(rate, 1.0)).c_str());
+                        fflush(stdout); pause_said = true;
+                    }
                 }
             }
             if (bench && !bench_started && nready == (int)G_N) { bench_started = true; t_bench = now; }
@@ -1933,7 +1939,9 @@ int main(int argc, char **argv) {
                 tlast = now;
                 u64 steps = cpu_steps; for (size_t di = 0; di < G_N; di++) steps += dev_steps[di];
                 const double rate = steps / el;
-                if (pre_phase) {
+                if (pre_phase && paused) {
+                    // table full: nothing changes until the key arrives, so no status lines
+                } else if (pre_phase) {
                     double have; u64 dups; { std::lock_guard<std::mutex> lk(mtx); have = tab_entries(); dups = pre_dups; }
                     const double w = table_work(have);
                     printf("[%8.0fs] %.3e it/s | table %.4g entries (%.1f%% of the target), %llu repeats skipped | a solve now: ~2^%.2f it, ~%s\n",

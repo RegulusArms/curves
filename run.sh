@@ -484,12 +484,16 @@ interactive() {
          echo "  1) build a table in RAM while waiting (recommended when there is no saved table)"
          echo "  2) load the saved table and keep extending it while waiting"
          echo "  3) no table: plain solve after 00:00"
-         read -r -p "  how> " ch || continue
+         read -r -p "  how [1]> " ch || continue
+         ch=${ch:-1}
+         case "$ch" in 1|2|3) ;; *) echo "  \"$ch\" is not 1, 2 or 3: back to the menu"; continue ;; esac
+         if [ "$ch" = 2 ] && [ ! -f "$tp" ]; then echo "  no saved table at $tp: build one with 4, or choose 1"; continue; fi
          [ -z "$handle" ] && echo "  note: no handle set, so the solution will not be signed or submitted"
          if [ "$submit" = 1 ]; then
-           read -r -p "  This posts the solution to ecdlp.live as $handle. Type yes to continue: " key || continue
-           [ "$key" = yes ] || continue
+           read -r -p "  This posts the solution to ecdlp.live as $handle. Continue? (yes/no) " key || continue
+           case "${key,,}" in y|yes) ;; *) echo "  not confirmed: back to the menu"; continue ;; esac
          fi
+         echo "  Starting. Status lines appear every 5 s until 00:00 UTC; Ctrl-C cancels the run."
          case "$ch" in 1) run "$curve" next ram ;; 2) run "$curve" next table ;; 3) run "$curve" next ;; esac ;;
       4) read -r -p "  stop at how many entries (Enter: as many as fit)? " key || continue
          run "$curve" table build $key ;;
